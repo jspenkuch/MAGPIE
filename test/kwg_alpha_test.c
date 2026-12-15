@@ -1,5 +1,6 @@
 #include "kwg_alpha_test.h"
 
+#include "../src/def/letter_distribution_defs.h"
 #include "../src/ent/kwg.h"
 #include "../src/ent/kwg_alpha.h"
 #include "../src/ent/letter_distribution.h"
@@ -8,9 +9,30 @@
 #include "../src/impl/config.h"
 #include "test_util.h"
 #include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+static bool brute_force_kwg_accepts_alpha_with_blanks(const KWG *kwg,
+                                                      const Rack *rack) {
+  if (rack_get_letter(rack, 0) == 0) {
+    return kwg_accepts_alpha(kwg, rack);
+  }
+  const uint16_t dist_size = rack_get_dist_size(rack);
+  Rack designated_rack;
+  rack_copy(&designated_rack, rack);
+  rack_take_letter(&designated_rack, 0);
+  for (uint16_t letter = 1; letter < dist_size; letter++) {
+    rack_add_letter(&designated_rack, (MachineLetter)letter);
+    if (brute_force_kwg_accepts_alpha_with_blanks(kwg, &designated_rack)) {
+      return true;
+    }
+    rack_take_letter(&designated_rack, (MachineLetter)letter);
+  }
+  return false;
+}
 
 void assert_kwg_accepts_alpha(const KWG *kwg, const LetterDistribution *ld,
                               const char *rack_string, bool accepts) {
@@ -123,6 +145,65 @@ void test_kwg_accepts_alpha(void) {
   assert_kwg_accepts_alpha_with_blanks(kwg, ld, "EARWIG??", true);
   assert_kwg_accepts_alpha_with_blanks(kwg, ld, "TRONGLE?", false);
   assert_kwg_accepts_alpha_with_blanks(kwg, ld, "QQ??", false);
+
+  // Additional edge cases: empty, 1-letter, repeated letters, 1-3 blanks,
+  // long words, and boundary letters (A/Z).
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "", false);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "?", false);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "A?", true);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "Q?", true);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "V?", false);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "Z?", true);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "ZZ?", true);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "ZZZ?", true);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "ZZZZ?", false);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "QQ?", false);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "VV?", true);  // VAV
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "VV??", true); // VIVA
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "VVV?", false);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "VVV??", false);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "JQVWX??", false);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "AEINR??", true);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "ENZXONHPOEUYAB?", true);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "ENZXONHPOEUYABZ?", false);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "OXYPHENBUTAZO??", true);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "???", true);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "QQ???", true);
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "ZZZZ???", true); // PIZZAZZ
+  assert_kwg_accepts_alpha_with_blanks(kwg, ld, "QQQQ???", false);
+
+  // Exhaustive parity check against brute-force reference across both the
+  // sibling-bitset fast path and the linear-scan fallback path.
+  KWG fallback_kwg = *kwg;
+  fallback_kwg.sibling_tiles = NULL;
+  fallback_kwg.accepting_tiles = NULL;
+
+  const uint16_t dist_size = ld_get_size(ld);
+  Rack *test_rack = rack_create(dist_size);
+  uint64_t rng_state = UINT64_C(0x123456789ABCDEF0);
+  for (int trial_idx = 0; trial_idx < 120; trial_idx++) {
+    rack_reset(test_rack);
+    const int num_blanks = trial_idx % 3;
+    const int num_naturals = 1 + (trial_idx % 7);
+    for (int blank_idx = 0; blank_idx < num_blanks; blank_idx++) {
+      rack_add_letter(test_rack, 0);
+    }
+    for (int nat_idx = 0; nat_idx < num_naturals; nat_idx++) {
+      rng_state = rng_state * UINT64_C(6364136223846793005) +
+                  UINT64_C(1442695040888963407);
+      const MachineLetter ml =
+          (MachineLetter)(1 + ((rng_state >> 33) % (uint64_t)(dist_size - 1)));
+      rack_add_letter(test_rack, ml);
+    }
+    const bool expected =
+        brute_force_kwg_accepts_alpha_with_blanks(kwg, test_rack);
+    const bool actual_fast = kwg_accepts_alpha_with_blanks(kwg, test_rack);
+    const bool actual_fallback =
+        kwg_accepts_alpha_with_blanks(&fallback_kwg, test_rack);
+    assert(actual_fast == expected);
+    assert(actual_fallback == expected);
+  }
+  rack_destroy(test_rack);
 
   config_destroy(config);
 }
