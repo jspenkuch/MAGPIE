@@ -3,6 +3,7 @@
 #include "../compat/cpthread.h"
 #include "../compat/cpthread_defs.h"
 #include "../compat/ctime.h"
+#include "../compat/memory_info.h"
 #include "../def/bai_defs.h"
 #include "../def/equity_defs.h"
 #include "../def/game_defs.h"
@@ -324,6 +325,7 @@ PlayChooser *play_chooser_create(const PlayChooserStrategy *strategy) {
   play_chooser->inference_carry = NULL;
   play_chooser->game_before_previous_move = NULL;
   play_chooser->previous_move = NULL;
+  play_chooser->inference_args = (InferenceArgs){0};
   return play_chooser;
 }
 
@@ -353,6 +355,11 @@ void play_chooser_start_new_game(PlayChooser *play_chooser) {
   }
   play_chooser->game_before_previous_move = NULL;
   play_chooser->previous_move = NULL;
+  play_chooser->inference_args = (InferenceArgs){0};
+}
+
+void play_chooser_set_seed(PlayChooser *play_chooser, uint64_t seed) {
+  play_chooser->strategy.seed = seed;
 }
 
 void play_chooser_set_previous_move(PlayChooser *play_chooser,
@@ -447,14 +454,19 @@ static void play_chooser_infer_previous_move(PlayChooser *play_chooser,
         error_stack);
 }
 
-// The chooser's shared transposition table, created on first use. Shared
-// across the branch evaluations and the move-choosing solves so search
+// The chooser's shared transposition table, created on first use unless
+// supplied via strategy.shared_endgame_tt. Shared across PEG solves,
+// challenge branch evaluations, and move-choosing endgame solves so search
 // results carry over between them.
 static TranspositionTable *
 play_chooser_get_endgame_tt(PlayChooser *play_chooser) {
+  if (play_chooser->strategy.shared_endgame_tt != NULL) {
+    return play_chooser->strategy.shared_endgame_tt;
+  }
   if (play_chooser->endgame_tt == NULL) {
-    play_chooser->endgame_tt =
-        transposition_table_create(PLAY_CHOOSER_ENDGAME_TT_FRACTION);
+    play_chooser->endgame_tt = transposition_table_create_with_threads(
+        PLAY_CHOOSER_ENDGAME_TT_FRACTION, TT_MIN_SIZE_POWER,
+        play_chooser_get_num_threads(&play_chooser->strategy));
   }
   return play_chooser->endgame_tt;
 }
@@ -955,7 +967,9 @@ static bool play_chooser_run_peg(PlayChooser *play_chooser, const Game *game,
                 benchmarking ? play_chooser_benchmark_peg_candidate_done : NULL,
                 /*on_scenario_done=*/NULL,
                 /*user_data=*/benchmarking ? &benchmark_context : NULL,
-                /*poll=*/NULL, /*shared_endgame_tt=*/NULL, /*checkpoint=*/NULL,
+                /*poll=*/NULL,
+                /*shared_endgame_tt=*/play_chooser_get_endgame_tt(play_chooser),
+                /*checkpoint=*/NULL,
                 /*resume=*/false, &peg_args);
   PegResult peg_result = {0};
   peg_solve(&peg_args, &peg_result, error_stack);

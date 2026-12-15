@@ -651,7 +651,11 @@ AutoplayWorker *autoplay_worker_create(const AutoplayArgs *args,
   if (any_player_uses_play_chooser) {
     autoplay_worker->error_stack = error_stack_create();
   }
-  if (shared_data->solver_tt) {
+  const bool any_player_solves =
+      ap_args->type == AUTOPLAY_TYPE_DEFAULT &&
+      (autoplay_solver_settings_solves(&ap_args->solver_settings[0]) ||
+       autoplay_solver_settings_solves(&ap_args->solver_settings[1]));
+  if (any_player_solves) {
     autoplay_worker->solver_ctx = autoplay_solver_ctx_create();
     if (autoplay_worker->error_stack == NULL) {
       autoplay_worker->error_stack = error_stack_create();
@@ -727,6 +731,32 @@ LeavegenSharedData *leavegen_shared_data_create(
   return shared_data;
 }
 
+static const double AUTOPLAY_MAX_SOLVER_TT_FRACTION = 0.5;
+
+static bool
+play_chooser_strategy_uses_endgame_tt(const PlayChooserStrategy *strategy) {
+  return strategy->endgame_eval == PLAY_CHOOSER_EVAL_ENDGAME ||
+         strategy->pre_endgame_eval == PLAY_CHOOSER_EVAL_PEG;
+}
+
+static bool autoplay_uses_solver_tt(const AutoplayArgs *args) {
+  if (args->type != AUTOPLAY_TYPE_DEFAULT) {
+    return false;
+  }
+  if (autoplay_solver_settings_solves(&args->solver_settings[0]) ||
+      autoplay_solver_settings_solves(&args->solver_settings[1])) {
+    return true;
+  }
+  for (int player_index = 0; player_index < 2; player_index++) {
+    if (args->use_play_chooser[player_index] &&
+        play_chooser_strategy_uses_endgame_tt(
+            &args->play_chooser_strategies[player_index])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Use NULL for the KLV when not running in leave gen mode. forced_racks and
 // num_forced_racks are only meaningful when klv is non-NULL (see
 // leavegen_shared_data_create); pushes to error_stack and returns NULL on
@@ -754,11 +784,19 @@ autoplay_shared_data_create(const AutoplayArgs *args, int num_autoplay_threads,
   shared_data->leavegen_shared_data = NULL;
   shared_data->solver_tt = NULL;
   shared_data->solver_num_threads = 1;
-  if (args->type == AUTOPLAY_TYPE_DEFAULT &&
-      (autoplay_solver_settings_solves(&args->solver_settings[0]) ||
-       autoplay_solver_settings_solves(&args->solver_settings[1]))) {
-    shared_data->solver_tt =
-        transposition_table_create(args->solver_tt_fraction_of_mem);
+  if (first_gen_num_games > 0 && autoplay_uses_solver_tt(args)) {
+    double tt_fraction = args->solver_tt_fraction_of_mem;
+    if (tt_fraction <= 0.0) {
+      tt_fraction = DEFAULT_TT_FRACTION;
+    }
+    if (tt_fraction > AUTOPLAY_MAX_SOLVER_TT_FRACTION) {
+      tt_fraction = AUTOPLAY_MAX_SOLVER_TT_FRACTION;
+    }
+    const int tt_zero_threads = args->total_num_threads > 0
+                                    ? args->total_num_threads
+                                    : num_autoplay_threads;
+    shared_data->solver_tt = transposition_table_create_with_threads(
+        tt_fraction, TT_MIN_SIZE_POWER, tt_zero_threads);
   }
   shared_data->pat_gen_shared_data = NULL;
   if (klv) {
@@ -927,19 +965,26 @@ void game_runner_destroy(GameRunner *game_runner) {
   free(game_runner);
 }
 
-static void game_runner_create_play_choosers(AutoplayWorker *autoplay_worker,
-                                             GameRunner *game_runner,
-                                             uint64_t seed) {
-  game_runner_destroy_play_choosers(game_runner);
+static void
+game_runner_prepare_play_choosers(const AutoplayWorker *autoplay_worker,
+                                  GameRunner *game_runner, uint64_t seed) {
   const AutoplayArgs *args = &autoplay_worker->args;
   for (int player_index = 0; player_index < 2; player_index++) {
     if (!args->use_play_chooser[player_index]) {
       continue;
     }
+    const uint64_t player_seed = seed + (uint64_t)player_index;
+    PlayChooser *existing = game_runner->play_choosers[player_index];
+    if (existing != NULL) {
+      play_chooser_start_new_game(existing);
+      play_chooser_set_seed(existing, player_seed);
+      continue;
+    }
     PlayChooserStrategy strategy = args->play_chooser_strategies[player_index];
     strategy.game_timer = &game_runner->game_timer;
     strategy.overtime_period_seconds = args->overtime_period_seconds;
-    strategy.seed = seed + (uint64_t)player_index;
+    strategy.shared_endgame_tt = game_runner->shared_data->solver_tt;
+    strategy.seed = player_seed;
     game_runner->play_choosers[player_index] = play_chooser_create(&strategy);
   }
 }
@@ -961,8 +1006,8 @@ void game_runner_start(AutoplayWorker *autoplay_worker, GameRunner *game_runner,
                                autoplay_worker->args.time_control_seconds[0],
                                autoplay_worker->args.time_control_seconds[1]);
   game_runner->timing = (AutoplayGameTiming){0};
-  game_runner_create_play_choosers(autoplay_worker, game_runner,
-                                   iter_output->seed);
+  game_runner_prepare_play_choosers(autoplay_worker, game_runner,
+                                    iter_output->seed);
   if (game_runner->game_one_move_behind) {
     Game *game_one_move_behind = game_runner->game_one_move_behind;
     game_reset(game_one_move_behind);

@@ -684,6 +684,17 @@ void test_autoplay_play_chooser(void) {
   play_chooser_benchmark_stop();
   assert(stats.sim_inferences > 0);
 
+  // Multi-game paired run with PlayChooser on both seats exercises chooser
+  // reuse across games and the run-wide shared solver TT.
+  load_and_exec_config_or_die(
+      config, "autoplay games 2 -gp true -threads 2 -ttfraction 0.001 "
+              "-pc1 50 -pc2 50 -seed 127");
+  machine_output = autoplay_results_to_string(
+      config_get_autoplay_results(config), false, false);
+  assert(has_substring(machine_output, "autoplay games 4"));
+  assert(has_substring(machine_output, "playchooser 1 1 50 50"));
+  free(machine_output);
+
   config_destroy(config);
 }
 

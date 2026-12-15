@@ -7,6 +7,7 @@
 #include "../ent/lamc_args.h"
 #include "../ent/move.h"
 #include "../ent/rlamc_args.h"
+#include "../ent/transposition_table.h"
 #include "../ent/win_pct.h"
 #include "../util/io_util.h"
 #include <stdbool.h>
@@ -142,6 +143,10 @@ typedef struct PlayChooserStrategy {
   bool sim_use_inference;
   bool sim_inference_carry;
   InferenceArgs sim_inference_args;
+  // Optional shared transposition table for endgame and PEG solves (not
+  // owned; never destroyed by PlayChooser). When NULL, the chooser lazily
+  // allocates and owns its own table on first use.
+  TranspositionTable *shared_endgame_tt;
   uint64_t seed;
 } PlayChooserStrategy;
 
@@ -253,6 +258,10 @@ void play_chooser_set_previous_move(PlayChooser *play_chooser,
 // whose sims infer with carry-over must be told when it is used for another
 // game.
 void play_chooser_start_new_game(PlayChooser *play_chooser);
+
+// Updates the chooser's RNG seed for subsequent searches (for example, when
+// reusing a chooser across games in autoplay).
+void play_chooser_set_seed(PlayChooser *play_chooser, uint64_t seed);
 
 // Returns the current search budget for the player on turn. Zero means there
 // is not enough safely spendable clock for a non-static search.
