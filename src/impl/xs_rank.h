@@ -2,10 +2,13 @@
 #define XS_RANK_H
 
 #include "../ent/board_layout.h"
+#include "../ent/cross_set_cache.h"
 #include "../ent/game.h"
 #include "../ent/letter_distribution.h"
+#include "../ent/move.h"
 #include "../ent/players_data.h"
 #include "../util/io_util.h"
+#include <stdbool.h>
 #include <stdint.h>
 
 typedef struct XSMove {
@@ -20,6 +23,10 @@ typedef struct XSRanker {
   BoardLayout *layout;
   LetterDistribution *distribution;
   Game *game;
+  MoveList *moves;
+  CrossSetCache *cross_set_cache;
+  char prev_board[225];
+  bool has_prev_board;
 } XSRanker;
 
 XSRanker *xs_ranker_create(const char *paths, unsigned profile,

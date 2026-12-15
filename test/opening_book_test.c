@@ -735,7 +735,7 @@ static char *pooled_passes(void) {
   return string_builder_dump_and_destroy(sb, NULL);
 }
 
-enum { BOOK_GAMES = 6 };
+enum { BOOK_GAMES = 6, PARALLEL_TEST_RACKS = 256 };
 
 // Autoplay plays the book on a game's first turn only: with a book of
 // passes, every game's first move is a pass, and the second player, on the
@@ -913,6 +913,171 @@ test_contribute_opens_with_the_book(const OpeningsDir *openings_dir) {
   (void)remove(settings_path);
 }
 
+// Exercises parallel batch building, fast zero-alloc JSONL parsing, fast
+// empty-board classic validation/scoring/encoding (horizontal, vertical,
+// blanks, bingo, exchange, pass), and deterministic lowest-line-number error
+// reporting within a parallel batch.
+static void test_parallel_batch_and_fast_encoder(const OpeningsDir *openings_dir) {
+  // NOLINTNEXTLINE(misc-redundant-expression)
+  if (BOARD_DIM != 15 || RACK_SIZE != 7) {
+    return;
+  }
+  ErrorStack *error_stack = error_stack_create();
+  LetterDistribution *ld =
+      ld_create(DEFAULT_TEST_DATA_PATH, "english", error_stack);
+  assert(error_stack_is_empty(error_stack));
+  OpeningBookRanker ranker;
+  opening_book_ranker_init(&ranker, ld);
+
+  // Build 256 distinct English racks with varied legal plays.
+  char rack_strs[PARALLEL_TEST_RACKS][16];
+  Rack rack;
+  rack_set_dist_size_and_reset(&rack, ld_get_size(ld));
+  int collected = 0;
+  for (uint32_t rank = 0;
+       rank < opening_book_ranker_get_num_racks(&ranker) &&
+       collected < PARALLEL_TEST_RACKS;
+       rank += 5003) {
+    opening_book_ranker_unrank(&ranker, rank, &rack);
+    int pos = 0;
+    for (int ml = 0; ml < ld_get_size(ld); ml++) {
+      const int copies = rack_get_letter(&rack, (MachineLetter)ml);
+      for (int copy_idx = 0; copy_idx < copies; copy_idx++) {
+        rack_strs[collected][pos++] =
+            ml == 0 ? '?' : (char)('A' + ml - 1);
+      }
+    }
+    rack_strs[collected][pos] = '\0';
+    collected++;
+  }
+  assert(collected == PARALLEL_TEST_RACKS);
+
+  // Ensure rack 0 is AEINRST for a full 7-tile bingo check, and rack 1 is
+  // ?AAEEII for a blank + vertical/horizontal placement check.
+  memcpy(rack_strs[0], "AEINRST", 8);
+  memcpy(rack_strs[1], "?AAEEII", 8);
+
+  StringBuilder *sb = string_builder_create();
+  string_builder_add_formatted_string(
+      sb,
+      "{\"format\":\"magpie-pooled-openings\",\"version\":1,"
+      "\"lexicon\":\"CSW21\",\"rule\":\"pooled-blended-utility\","
+      "\"source_export_sha256\":\"00\",\"job\":{\"job\":{"
+      "\"letter_distribution\":\"english\",\"layout\":\"standard15\","
+      "\"variant\":\"classic\",\"bingo_bonus\":50,\"title\":\"parallel\"},"
+      "\"opening_racks\":{\"rack_size\":%d,\"total_racks\":%d},"
+      "\"players\":[{\"num_plies\":5}]}}\n",
+      RACK_SIZE, PARALLEL_TEST_RACKS);
+  for (int idx = 0; idx < PARALLEL_TEST_RACKS; idx++) {
+    if (idx == 0) {
+      string_builder_add_formatted_string(
+          sb,
+          "{\"rack\":\"%s\",\"sims\":3,\"top_votes\":2,\"runner_up_votes\":1,"
+          "\"no_consensus\":false,\"ranked\":50,\"moves\":["
+          "{\"move\":\"8D RETAINS\",\"score\":66,\"equity\":66.000,"
+          "\"iterations\":2000,\"win_pct\":62.5,\"utility\":0.625,\"votes\":2,"
+          "\"plies\":[[30.0,10.0],[35.0,15.0]]},"
+          "{\"move\":\"H7 AT\",\"score\":4,\"equity\":4.000,"
+          "\"iterations\":1000,\"win_pct\":45.0,\"utility\":0.45,\"votes\":1,"
+          "\"plies\":[[25.0,5.0],[30.0,10.0]]},"
+          "{\"move\":\"(exch AE)\",\"score\":0,\"equity\":-1.000,"
+          "\"iterations\":500,\"win_pct\":40.0,\"utility\":0.40,\"votes\":0,"
+          "\"plies\":[[20.0,4.0],[28.0,8.0]]}]}\n",
+          rack_strs[idx]);
+    } else if (idx == 1) {
+      string_builder_add_formatted_string(
+          sb,
+          "{\"rack\":\"%s\",\"sims\":2,\"top_votes\":2,\"runner_up_votes\":0,"
+          "\"no_consensus\":true,\"ranked\":12,\"moves\":["
+          "{\"move\":\"8H Aa\",\"score\":2,\"equity\":5.000,"
+          "\"iterations\":1200,\"win_pct\":51.0,\"utility\":0.51,\"votes\":2,"
+          "\"plies\":[[22.0,6.0],[29.0,9.0]]},"
+          "{\"move\":\"pass\",\"score\":0,\"equity\":-1000.000,"
+          "\"iterations\":400,\"win_pct\":35.0,\"utility\":0.35,\"votes\":0,"
+          "\"plies\":[[18.0,3.0],[26.0,7.0]]}]}\n",
+          rack_strs[idx]);
+    } else {
+      string_builder_add_formatted_string(
+          sb,
+          "{\"rack\":\"%s\",\"sims\":2,\"top_votes\":2,\"runner_up_votes\":0,"
+          "\"no_consensus\":false,\"ranked\":5,\"moves\":["
+          "{\"move\":\"(exch %c)\",\"score\":0,\"equity\":0.500,"
+          "\"iterations\":800,\"win_pct\":48.0,\"utility\":0.48,\"votes\":2,"
+          "\"plies\":[[21.0,5.0],[27.0,8.0]]},"
+          "{\"move\":\"pass\",\"score\":0,\"equity\":-1000.000,"
+          "\"iterations\":400,\"win_pct\":40.0,\"utility\":0.40,\"votes\":0,"
+          "\"plies\":[[19.0,4.0],[25.0,7.0]]}]}\n",
+          rack_strs[idx], rack_strs[idx][0]);
+    }
+  }
+  char *contents = string_builder_dump_and_destroy(sb, NULL);
+  char *pooled =
+      get_formatted_string("%s/books/CSW21.pooled.jsonl", openings_dir->dir);
+  char *book_path =
+      get_formatted_string("%s/books/CSW21.obk", openings_dir->dir);
+  opening_fixture_write_file(pooled, contents);
+  (void)remove(book_path);
+  const int built =
+      opening_book_build(openings_dir->data_paths, pooled, book_path,
+                         error_stack);
+  assert(error_stack_is_empty(error_stack));
+  assert(built == PARALLEL_TEST_RACKS);
+
+  OpeningBook *book =
+      opening_book_create(openings_dir->data_paths, "CSW21", error_stack);
+  assert(error_stack_is_empty(error_stack));
+  assert(book != NULL);
+  assert(opening_book_get_info(book)->num_present == PARALLEL_TEST_RACKS);
+  rack_set_to_string(ld, &rack, "AEINRST");
+  const OpeningBookRecord *rec0 = opening_book_lookup(book, ld, &rack);
+  assert(rec0 != NULL && opening_book_record_get_num_moves(rec0) == 3);
+  assert(opening_move_get_score(
+             opening_book_move_get_opening(opening_book_record_get_move(rec0, 0))) ==
+         66);
+  rack_set_to_string(ld, &rack, "?AAEEII");
+  const OpeningBookRecord *rec1 = opening_book_lookup(book, ld, &rack);
+  assert(rec1 != NULL && opening_book_record_get_num_moves(rec1) == 2);
+  assert(opening_book_record_has_no_consensus(rec1));
+  assert(opening_move_get_score(
+             opening_book_move_get_opening(opening_book_record_get_move(rec1, 0))) ==
+         2);
+  opening_book_destroy(book);
+
+  // Deterministic error reporting: inject a bad score on line 50 and a
+  // duplicate rack on line 100 in the same parallel batch; line 50 must win.
+  char *bad_copy = string_duplicate(contents);
+  const char *target = strstr(bad_copy, "\"score\":66");
+  assert(target != NULL);
+  // Corrupt line 2 (AEINRST) score from 66 to 67 and append a duplicate at end.
+  char *corrupted = get_formatted_string(
+      "%.*s\"score\":67%s{\"rack\":\"?AAEEII\",\"sims\":2,\"top_votes\":2,"
+      "\"runner_up_votes\":0,\"no_consensus\":false,\"ranked\":1,\"moves\":["
+      "{\"move\":\"pass\",\"score\":0,\"equity\":-1000.0,\"iterations\":100,"
+      "\"win_pct\":40.0,\"utility\":0.4,\"votes\":2,"
+      "\"plies\":[[20.0,5.0],[25.0,7.0]]}]}\n",
+      (int)(target - bad_copy), bad_copy, target + strlen("\"score\":66"));
+  opening_fixture_write_file(pooled, corrupted);
+  (void)remove(book_path);
+  const int bad_built = opening_book_build(openings_dir->data_paths, pooled,
+                                           book_path, error_stack);
+  assert(bad_built == 0);
+  assert(error_stack_top(error_stack) ==
+         ERROR_STATUS_CONVERT_MALFORMED_OPENINGS);
+  char *err_msg = error_stack_get_string_and_reset(error_stack);
+  assert(strstr(err_msg, "line 2:") != NULL);
+  assert(strstr(err_msg, "scores 66, not 67") != NULL);
+  free(err_msg);
+  free(corrupted);
+  free(bad_copy);
+  (void)remove(book_path);
+  (void)remove(pooled);
+  free(book_path);
+  free(pooled);
+  free(contents);
+  ld_destroy(ld);
+  error_stack_destroy(error_stack);
+}
+
 void test_opening_book(void) {
   test_ranker();
   OpeningsDir openings_dir;
@@ -927,6 +1092,7 @@ void test_opening_book(void) {
   test_rgs_shows_the_book(&openings_dir, game);
   test_autoplay_plays_the_book(&openings_dir);
   test_contribute_opens_with_the_book(&openings_dir);
+  test_parallel_batch_and_fast_encoder(&openings_dir);
   game_destroy(game);
   config_destroy(config);
   openings_dir_destroy(&openings_dir);

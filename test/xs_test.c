@@ -424,7 +424,61 @@ static void xs_test_review_inputs(void) {
   error_stack_destroy(errors);
 }
 
+static void xs_test_codebook_and_draws(void) {
+  ErrorStack *errors = error_stack_create();
+  // Canonical codebook JSON (fast streaming path) vs non-canonical JSON
+  // (reordered keys, whitespace, escaped extra string -> json_parse fallback).
+  const char *canonical =
+      "{\"format\":\"xs-word-codebook\",\"version\":1,\"id\":\"en-CSW24-v1\","
+      "\"language\":\"en\",\"lexicon\":\"CSW24\",\"words\":["
+      "[\"AA\",1],[\"AB\",2],[\"AC\",3],[\"AD\",3]]}\n";
+  const char *noncanonical =
+      "{ \"extra\" : \"escaped\\\"quote\", \"words\" : [ [ \"AA\" , 1 ] , "
+      "[ \"AB\" , 2 ] , [ \"AC\" , 3 ] , [ \"AD\" , 3 ] ], \"lexicon\" : "
+      "\"CSW24\", \"language\" : \"en\", \"id\" : \"en-CSW24-v1\", "
+      "\"version\" : 1.0, \"format\" : \"xs-word-codebook\" }";
+  XSCodebook *fast_book = xs_codebook_parse(canonical, errors);
+  xs_assert_ok(errors);
+  XSCodebook *fallback_book = xs_codebook_parse(noncanonical, errors);
+  xs_assert_ok(errors);
+  assert(fast_book && fallback_book);
+  assert(fast_book->count == fallback_book->count);
+  for (int index = 0; index < fast_book->count; index++) {
+    assert(strcmp(fast_book->words[index].word,
+                  fallback_book->words[index].word) == 0);
+    assert(fast_book->words[index].length ==
+           fallback_book->words[index].length);
+    assert(fast_book->words[index].code == fallback_book->words[index].code);
+  }
+  xs_codebook_destroy(fast_book);
+  xs_codebook_destroy(fallback_book);
+
+  // Exercise 1-, 2-, and 3-tile draws including duplicate letters and blanks
+  // (AA, AAA, AAB, ABB, ABC, ?A, ??A) through encode + decode round-trips.
+  const char *draw_gcg =
+      "#lexicon CSW24\n#player1 a Alice\n#player2 b Bob\n"
+      ">a: AABCCDE 8G CAB +14 14\n"
+      ">b: EEIIOOU 7G OI +6 6\n"
+      ">a: AAAADEE 9G AD +8 22\n"
+      ">b: ??EEEOU 10G EU +4 10\n"
+      ">a: AAADEEF 6G EF +10 32\n";
+  char *tok = xs_game_encode(draw_gcg, "/missing", 0, NULL, errors);
+  xs_assert_ok(errors);
+  assert(tok != NULL);
+  char *dec = xs_game_decode(tok, "/missing", errors);
+  xs_assert_ok(errors);
+  assert(dec != NULL);
+  char *again = xs_game_encode(dec, "/missing", 0, NULL, errors);
+  xs_assert_ok(errors);
+  assert(again && strcmp(again, tok) == 0);
+  free(again);
+  free(dec);
+  free(tok);
+  error_stack_destroy(errors);
+}
+
 void test_xs(void) {
+  xs_test_codebook_and_draws();
   xs_test_review_inputs();
   xs_test_gzip();
   xs_test_frequencies();

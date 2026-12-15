@@ -492,15 +492,11 @@ static int xs_draw_order(const void *left, const void *right) {
   return strcmp(first->tiles, second->tiles);
 }
 
-static unsigned xs_draws(const XSState *state, const int base[27],
-                         unsigned count, XSDraw *draws) {
-  if (count < 1 || count > 3) {
-    return 0;
-  }
-  int pool[27];
-  memcpy(pool, xs_distribution_counts, sizeof(pool));
+static void xs_draw_pool(const XSState *state, const int base[27],
+                         int pool[27]) {
+  memcpy(pool, xs_distribution_counts, sizeof(int) * 27);
   for (int square = 0; square < 225; square++) {
-    char letter = state->board[square];
+    const char letter = state->board[square];
     if (letter) {
       pool[letter >= 'a' ? 0 : letter - 'A' + 1]--;
     }
@@ -511,39 +507,105 @@ static unsigned xs_draws(const XSState *state, const int base[27],
       pool[letter] = 0;
     }
   }
+}
+
+static inline uint32_t xs_draw_weight_2(const int pool[27], int first,
+                                        int second) {
+  const int p_first = pool[first];
+  if (first == second) {
+    return p_first >= 2 ? (uint32_t)((p_first * (p_first - 1)) / 2) : 0U;
+  }
+  return (uint32_t)p_first * (uint32_t)pool[second];
+}
+
+static inline uint32_t xs_draw_weight_3(const int pool[27], int first,
+                                        int second, int third) {
+  const int p_first = pool[first];
+  if (first == second) {
+    if (second == third) {
+      return p_first >= 3
+                 ? (uint32_t)((p_first * (p_first - 1) * (p_first - 2)) / 6)
+                 : 0U;
+    }
+    return p_first >= 2
+               ? (uint32_t)((p_first * (p_first - 1)) / 2) *
+                     (uint32_t)pool[third]
+               : 0U;
+  }
+  const int p_second = pool[second];
+  if (second == third) {
+    return p_second >= 2
+               ? (uint32_t)p_first *
+                     (uint32_t)((p_second * (p_second - 1)) / 2)
+               : 0U;
+  }
+  return (uint32_t)p_first * (uint32_t)p_second * (uint32_t)pool[third];
+}
+
+static unsigned xs_draws(const XSState *state, const int base[27],
+                         unsigned count, XSDraw *draws) {
+  if (count < 1 || count > 3) {
+    return 0;
+  }
+  int pool[27];
+  xs_draw_pool(state, base, pool);
   unsigned size = 0;
-  for (int first = 0; first < 27; first++) {
-    for (int second = count > 1 ? first : 26; second < 27; second++) {
-      for (int third = count > 2 ? second : 26; third < 27; third++) {
-        int counts[27] = {0};
-        counts[first]++;
-        if (count > 1) {
-          counts[second]++;
+  if (count == 1) {
+    for (int first = 0; first < 27; first++) {
+      const uint32_t weight = (uint32_t)pool[first];
+      if (weight && size < XS_DRAW_CAPACITY) {
+        XSDraw *draw = &draws[size++];
+        draw->weight = weight;
+        draw->tiles[0] = xs_alphabet[first];
+        draw->tiles[1] = '\0';
+        draw->tiles[2] = '\0';
+        draw->tiles[3] = '\0';
+      }
+    }
+  } else if (count == 2) {
+    for (int first = 0; first < 27; first++) {
+      if (pool[first] == 0) {
+        continue;
+      }
+      for (int second = first; second < 27; second++) {
+        if (pool[second] == 0) {
+          continue;
         }
-        if (count > 2) {
-          counts[third]++;
-        }
-        uint32_t weight = 1;
-        for (int letter = 0; letter < 27; letter++) {
-          uint32_t ways = 1;
-          for (int tile = 1; tile <= counts[letter]; tile++) {
-            ways =
-                ways *
-                (uint32_t)(pool[letter] >= tile ? pool[letter] - tile + 1 : 0) /
-                (unsigned)tile;
-          }
-          weight *= ways;
-        }
+        const uint32_t weight = xs_draw_weight_2(pool, first, second);
         if (weight && size < XS_DRAW_CAPACITY) {
           XSDraw *draw = &draws[size++];
-          memset(draw, 0, sizeof(*draw));
           draw->weight = weight;
           draw->tiles[0] = xs_alphabet[first];
-          if (count > 1) {
-            draw->tiles[1] = xs_alphabet[second];
+          draw->tiles[1] = xs_alphabet[second];
+          draw->tiles[2] = '\0';
+          draw->tiles[3] = '\0';
+        }
+      }
+    }
+  } else {
+    for (int first = 0; first < 27; first++) {
+      if (pool[first] == 0) {
+        continue;
+      }
+      for (int second = first; second < 27; second++) {
+        if (pool[second] == 0) {
+          continue;
+        }
+        if (first == second && pool[first] < 2) {
+          continue;
+        }
+        for (int third = second; third < 27; third++) {
+          if (pool[third] == 0) {
+            continue;
           }
-          if (count > 2) {
+          const uint32_t weight = xs_draw_weight_3(pool, first, second, third);
+          if (weight && size < XS_DRAW_CAPACITY) {
+            XSDraw *draw = &draws[size++];
+            draw->weight = weight;
+            draw->tiles[0] = xs_alphabet[first];
+            draw->tiles[1] = xs_alphabet[second];
             draw->tiles[2] = xs_alphabet[third];
+            draw->tiles[3] = '\0';
           }
         }
       }
@@ -561,6 +623,94 @@ static unsigned xs_rank_bits(unsigned rank, unsigned order) {
     prefix >>= 1;
   }
   return (width * 2) - 1 + order;
+}
+
+// Computes the exact rank of `tiles` (length 2 or 3, sorted in xs_alphabet
+// order) among all positive-weight draws without allocating or sorting.
+// Returns true and sets `*rank_out` if the draw is valid and worth ranking.
+static bool xs_find_draw_rank(const XSState *state, const int base[27],
+                              const char *tiles, unsigned count,
+                              unsigned *rank_out) {
+  if (count < 2 || count > 3) {
+    return false;
+  }
+  int pool[27];
+  xs_draw_pool(state, base, pool);
+  const int target_0 = (int)(strchr(xs_alphabet, tiles[0]) - xs_alphabet);
+  const int target_1 = (int)(strchr(xs_alphabet, tiles[1]) - xs_alphabet);
+  const int target_2 =
+      count == 3 ? (int)(strchr(xs_alphabet, tiles[2]) - xs_alphabet) : 0;
+  const uint32_t target_weight =
+      count == 2 ? xs_draw_weight_2(pool, target_0, target_1)
+                 : xs_draw_weight_3(pool, target_0, target_1, target_2);
+  if (target_weight == 0) {
+    return false;
+  }
+  const unsigned target_key =
+      ((unsigned)target_0 << 10) | ((unsigned)target_1 << 5) | (unsigned)target_2;
+  unsigned rank = 0;
+  if (count == 2) {
+    for (int first = 0; first < 27; first++) {
+      if (pool[first] == 0) {
+        continue;
+      }
+      for (int second = first; second < 27; second++) {
+        if (pool[second] == 0) {
+          continue;
+        }
+        const uint32_t weight = xs_draw_weight_2(pool, first, second);
+        if (weight > target_weight) {
+          rank++;
+        } else if (weight == target_weight) {
+          const unsigned key =
+              ((unsigned)first << 10) | ((unsigned)second << 5);
+          if (key < target_key) {
+            rank++;
+          }
+        }
+      }
+      if (xs_rank_bits(rank, 4) >= count * 5) {
+        return false;
+      }
+    }
+  } else {
+    for (int first = 0; first < 27; first++) {
+      if (pool[first] == 0) {
+        continue;
+      }
+      for (int second = first; second < 27; second++) {
+        if (pool[second] == 0) {
+          continue;
+        }
+        if (first == second && pool[first] < 2) {
+          continue;
+        }
+        for (int third = second; third < 27; third++) {
+          if (pool[third] == 0) {
+            continue;
+          }
+          const uint32_t weight = xs_draw_weight_3(pool, first, second, third);
+          if (weight > target_weight) {
+            rank++;
+          } else if (weight == target_weight) {
+            const unsigned key = ((unsigned)first << 10) |
+                                 ((unsigned)second << 5) | (unsigned)third;
+            if (key < target_key) {
+              rank++;
+            }
+          }
+        }
+      }
+      if (xs_rank_bits(rank, 4) >= count * 5) {
+        return false;
+      }
+    }
+  }
+  if (xs_rank_bits(rank, 4) >= count * 5) {
+    return false;
+  }
+  *rank_out = rank;
+  return true;
 }
 
 static void xs_rack_base(const XSState *state, unsigned player,
@@ -602,16 +752,8 @@ static void xs_write_rack(XSBuffer *out, const XSState *state,
   if (!count) {
     return;
   }
-  XSDraw *draws = calloc_or_die(XS_DRAW_CAPACITY, sizeof(*draws));
-  unsigned size = xs_draws(state, base, count, draws);
-  unsigned rank = size;
-  for (unsigned index = 0; index < size; index++) {
-    if (!strcmp(draws[index].tiles, tiles)) {
-      rank = index;
-      break;
-    }
-  }
-  bool ranked = rank < size && xs_rank_bits(rank, 4) < count * 5;
+  unsigned rank = 0;
+  const bool ranked = xs_find_draw_rank(state, base, tiles, count, &rank);
   xs_put(out, ranked, 1);
   if (ranked) {
     xs_put_rank(out, 4, rank);
@@ -624,7 +766,6 @@ static void xs_write_rack(XSBuffer *out, const XSState *state,
              5);
     }
   }
-  free(draws);
 }
 
 static void xs_read_rack(XSBuffer *in, const XSState *state, XSEvent *event,
@@ -636,7 +777,7 @@ static void xs_read_rack(XSBuffer *in, const XSState *state, XSEvent *event,
   char extra[8] = {0};
   if (count) {
     if (xs_get(in, 1)) {
-      XSDraw *draws = calloc_or_die(XS_DRAW_CAPACITY, sizeof(*draws));
+      XSDraw draws[XS_DRAW_CAPACITY];
       unsigned size = xs_draws(state, base, count, draws);
       unsigned rank = xs_get_rank(in, 4);
       if (rank >= size) {
@@ -644,7 +785,6 @@ static void xs_read_rack(XSBuffer *in, const XSState *state, XSEvent *event,
       } else {
         memcpy(extra, draws[rank].tiles, strlen(draws[rank].tiles) + 1);
       }
-      free(draws);
     } else {
       for (unsigned index = 0; index < count; index++) {
         unsigned letter = xs_get(in, 5);
