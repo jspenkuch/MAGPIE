@@ -59,6 +59,14 @@ const WMPEntry wmp_entry_unresolved_sentinel = {0};
 
 #define INITIAL_LAST_ANCHOR_COL (BOARD_DIM)
 
+enum {
+  // Maximum valid (leftstrip, rightstrip) spans for one WordSmog anchor: at
+  // most one valid leftstrip per left_empty in 0..RACK_SIZE and one valid
+  // rightstrip per right_empty in 0..(RACK_SIZE - left_empty).
+  ALPHA_MAX_SPANS = ((RACK_SIZE) + 1) * ((RACK_SIZE) + 2) / 2,
+  ALPHA_DP_STATES = 1 << (RACK_SIZE),
+};
+
 // The odd multiplier of gen_hash_lane's steps (MurmurHash3's fmix64).
 static const uint64_t LANE_HASH_MULTIPLIER = 0xFF51AFD7ED558CCDULL;
 static_assert(2 * BOARD_DIM <= 64,
@@ -1610,154 +1618,1387 @@ go_on_small(MoveGen *gen, int current_col, MachineLetter ml, bool fresh_tile,
   }
 }
 
-void go_on_alpha(MoveGen *gen, int current_col, MachineLetter L, int leftstrip,
-                 int rightstrip, bool unique_play, int main_word_score,
-                 int word_multiplier, Equity cross_score);
+static inline bool gen_uses_unordered_moves(const MoveGen *gen) {
+  return gen->move_record_type == MOVE_RECORD_ALL_SMALL ||
+         gen->move_record_type == MOVE_RECORD_TILES_PLAYED;
+}
 
-void recursive_gen_alpha(MoveGen *gen, int col, int leftstrip, int rightstrip,
-                         bool unique_play, Equity main_word_score,
-                         int word_multiplier, Equity cross_score) {
-  const MachineLetter current_letter = gen_cache_get_letter(gen, col);
+// gen_load_position skips sorting for unordered moves, so the scores
+// may still be from the previous position.
+static inline const Equity *gen_sorted_rack_scores(const MoveGen *gen) {
+  assert(!gen_uses_unordered_moves(gen));
+  return gen->full_rack_descending_tile_scores;
+}
+
+typedef struct AlphaSpanCandidate {
+  uint8_t leftstrip;
+  uint8_t rightstrip;
+  uint8_t num_empty;
+  Equity max_equity;
+  Equity max_score;
+} AlphaSpanCandidate;
+
+typedef struct AlphaSpan {
+  int leftstrip;
+  int rightstrip;
+  int num_empty;
+  int word_multiplier;
+  Equity base_score;
+  Equity pat_bound;
+  Equity max_opening_bonus;
+  bool has_opening_penalties;
+  bool has_restricted_slot;
+  int empty_cols[RACK_SIZE];
+  int slot_eff_mult[RACK_SIZE];
+  int sorted_eff_mult[RACK_SIZE];
+  Equity slot_vowel_penalty[RACK_SIZE];
+  uint32_t slot_mask[MAX_ALPHABET_SIZE];
+  uint8_t max_placeable[MAX_ALPHABET_SIZE];
+  uint64_t any_slot_letters;
+  uint8_t pt_counts[MAX_ALPHABET_SIZE];
+  uint8_t next_pt_ml[MAX_ALPHABET_SIZE + 1];
+} AlphaSpan;
+
+typedef struct AlphaAnchorContext {
+  int ld_size;
+  int rack_tiles;
+  int total_blanks;
+  bool records_leaves;
+  bool use_dp_best;
+  bool use_dp_best_small;
+  bool prune_with_bounds;
+  Equity pat_bound;
+  uint64_t rack_nat_mask;
+  uint8_t rack_counts[MAX_ALPHABET_SIZE];
+  uint8_t rack_suffix_nat[MAX_ALPHABET_SIZE + 1];
+} AlphaAnchorContext;
+
+typedef struct AlphaChosenState {
+  int num_chosen;
+  MachineLetter letters[RACK_SIZE];
+  uint8_t counts[RACK_SIZE];
+  uint8_t forced_blanks[RACK_SIZE];
+  uint8_t max_extra_blanks[RACK_SIZE];
+  uint8_t extra_blanks[RACK_SIZE];
+} AlphaChosenState;
+
+typedef struct AlphaTileGroup {
+  uint32_t allowed_slots;
+  Equity tile_score;
+  MachineLetter tile;
+  uint8_t count;
+  bool is_vowel;
+} AlphaTileGroup;
+
+typedef struct AlphaPermState {
+  AlphaTileGroup groups[RACK_SIZE];
+  int num_groups;
+  int slot_order[RACK_SIZE];
+  int rem_sorted_mult[RACK_SIZE + 1][RACK_SIZE];
+  Equity rem_max_opening_bonus[RACK_SIZE + 1];
+  Equity split_leave_equity;
+} AlphaPermState;
+
+static inline bool alpha_records_leaves(const MoveGen *gen) {
+  return gen->move_record_type != MOVE_RECORD_ALL_SMALL &&
+         gen->move_record_type != MOVE_RECORD_TILES_PLAYED &&
+         !move_record_type_is_best_small(gen->move_record_type);
+}
+
+static inline Equity alpha_clamp_equity(int64_t value) {
+  if (value < EQUITY_MIN_VALUE) {
+    return EQUITY_MIN_VALUE;
+  }
+  if (value > EQUITY_MAX_VALUE) {
+    return EQUITY_MAX_VALUE;
+  }
+  return (Equity)value;
+}
+
+static inline bool alpha_square_allows_rack(const MoveGen *gen, int col) {
   uint64_t possible_letters_here = gen_cache_get_cross_set(gen, col);
   if (possible_letters_here == 1) {
     possible_letters_here = 0;
   }
-  if (current_letter != ALPHABET_EMPTY_SQUARE_MARKER) {
-    const MachineLetter raw = get_unblanked_machine_letter(current_letter);
-    rack_add_letter(&gen->full_player_rack, raw);
-    go_on_alpha(gen, col, current_letter, leftstrip, rightstrip, unique_play,
-                main_word_score, word_multiplier, cross_score);
-    rack_take_letter(&gen->full_player_rack, raw);
-  } else if (!rack_is_empty(&gen->player_rack) &&
-             ((possible_letters_here & gen->rack_cross_set) != 0)) {
-    const MachineLetter ld_size = ld_get_size(&gen->ld);
-    for (MachineLetter ml = 1; ml < ld_size; ml++) {
-      const uint16_t number_of_ml = rack_get_letter(&gen->player_rack, ml);
-      if ((number_of_ml != 0 ||
-           rack_get_letter(&gen->player_rack, BLANK_MACHINE_LETTER) != 0) &&
-          board_is_letter_allowed_in_cross_set(possible_letters_here, ml)) {
-        if (number_of_ml > 0) {
-          alpha_leave_map_take_letter_and_update_current_index(
-              &gen->leave_map, &gen->player_rack, &gen->full_player_rack, ml,
-              ml);
-          gen->tiles_played++;
-          go_on_alpha(gen, col, ml, leftstrip, rightstrip, unique_play,
-                      main_word_score, word_multiplier, cross_score);
-          gen->tiles_played--;
-          alpha_leave_map_add_letter_and_update_current_index(
-              &gen->leave_map, &gen->player_rack, &gen->full_player_rack, ml,
-              ml);
-        }
-        // check blank
-        if (rack_get_letter(&gen->player_rack, BLANK_MACHINE_LETTER) > 0) {
-          alpha_leave_map_take_letter_and_update_current_index(
-              &gen->leave_map, &gen->player_rack, &gen->full_player_rack,
-              BLANK_MACHINE_LETTER, ml);
-          gen->tiles_played++;
-          go_on_alpha(gen, col, get_blanked_machine_letter(ml), leftstrip,
-                      rightstrip, unique_play, main_word_score, word_multiplier,
-                      cross_score);
-          gen->tiles_played--;
-          alpha_leave_map_add_letter_and_update_current_index(
-              &gen->leave_map, &gen->player_rack, &gen->full_player_rack,
-              BLANK_MACHINE_LETTER, ml);
-        }
+  return (possible_letters_here & gen->rack_cross_set) != 0;
+}
+
+static inline void alpha_sort_ints_desc(int *values, int count) {
+  for (int idx = 1; idx < count; idx++) {
+    const int val = values[idx];
+    int insert_idx = idx;
+    while (insert_idx > 0 && values[insert_idx - 1] < val) {
+      values[insert_idx] = values[insert_idx - 1];
+      insert_idx--;
+    }
+    values[insert_idx] = val;
+  }
+}
+
+static inline void alpha_sort_equities_desc(Equity *values, int count) {
+  for (int idx = 1; idx < count; idx++) {
+    const Equity val = values[idx];
+    int insert_idx = idx;
+    while (insert_idx > 0 && values[insert_idx - 1] < val) {
+      values[insert_idx] = values[insert_idx - 1];
+      insert_idx--;
+    }
+    values[insert_idx] = val;
+  }
+}
+
+// Returns false if no tile placement in [leftstrip..rightstrip] with equity <=
+// max_equity and score <= max_score can improve the current result under the
+// generation's record mode and exact tie-breaking rules.
+static inline bool alpha_span_can_beat_reference(const MoveGen *gen,
+                                                 int leftstrip, int rightstrip,
+                                                 int num_empty,
+                                                 Equity max_equity,
+                                                 Equity max_score) {
+  switch (gen->move_record_type) {
+  case MOVE_RECORD_ALL_SMALL:
+  case MOVE_RECORD_TILES_PLAYED:
+    return true;
+  case MOVE_RECORD_WITHIN_X_EQUITY_OF_BEST:
+    if (gen->best_move_equity_or_score == EQUITY_INITIAL_VALUE) {
+      return true;
+    }
+    return max_equity >= gen_get_cutoff_equity_or_score(gen);
+  case MOVE_RECORD_BEST_SMALL:
+  case MOVE_RECORD_BEST_SMALL_FACE:
+    if (gen->best_move_equity_or_score == EQUITY_INITIAL_VALUE) {
+      return true;
+    }
+    if (max_equity != gen->best_move_equity_or_score) {
+      return max_equity > gen->best_move_equity_or_score;
+    }
+    return gen->best_small_canonical_ties;
+  case MOVE_RECORD_BEST:
+  case MOVE_RECORD_ALL: {
+    const Move *ref = NULL;
+    if (gen->move_record_type == MOVE_RECORD_BEST) {
+      ref = gen_get_readonly_best_move(gen);
+      if (move_get_equity(ref) == EQUITY_INITIAL_VALUE) {
+        return true;
+      }
+    } else {
+      if (gen->stop_on_threshold ||
+          move_list_get_count(gen->move_list) <
+              move_list_get_capacity(gen->move_list)) {
+        return true;
+      }
+      ref = gen->move_list->moves[0];
+    }
+    const Equity ref_equity = move_get_equity(ref);
+    if (max_equity != ref_equity) {
+      return max_equity > ref_equity;
+    }
+    const Equity ref_score = move_get_score(ref);
+    if (max_score != ref_score) {
+      return max_score > ref_score;
+    }
+    const game_event_t ref_type = move_get_type(ref);
+    if (GAME_EVENT_TILE_PLACEMENT_MOVE != ref_type) {
+      return GAME_EVENT_TILE_PLACEMENT_MOVE < ref_type;
+    }
+    const bool vertical = board_is_dir_vertical(gen->dir);
+    const int row_start = vertical ? leftstrip : gen->current_row_index;
+    const int col_start = vertical ? gen->current_row_index : leftstrip;
+    if (row_start != move_get_row_start(ref)) {
+      return row_start < move_get_row_start(ref);
+    }
+    if (col_start != move_get_col_start(ref)) {
+      return col_start < move_get_col_start(ref);
+    }
+    if (gen->dir != move_get_dir(ref)) {
+      return move_get_dir(ref) != 0;
+    }
+    if (num_empty != move_get_tiles_played(ref)) {
+      return num_empty < move_get_tiles_played(ref);
+    }
+    const int tiles_length = rightstrip - leftstrip + 1;
+    if (tiles_length != move_get_tiles_length(ref)) {
+      return tiles_length < move_get_tiles_length(ref);
+    }
+    return true;
+  }
+  }
+  return true;
+}
+
+static inline Equity
+alpha_compute_split_leave_equity(const MoveGen *gen, const AlphaSpan *span,
+                                 const MachineLetter *tiles, int num_empty) {
+  if (gen->move_record_type == MOVE_RECORD_BEST_SMALL) {
+    return num_empty == gen->best_small_out_rack_size
+               ? gen->best_small_out_bonus
+               : 0;
+  }
+  if (gen->move_record_type == MOVE_RECORD_BEST_SMALL_FACE) {
+    Equity placed_face_value = 0;
+    for (int tile_idx = 0; tile_idx < num_empty; tile_idx++) {
+      const MachineLetter placed = tiles[tile_idx];
+      if (!get_is_blanked(placed)) {
+        placed_face_value += ld_get_score(&gen->ld, placed);
+      }
+    }
+    Equity ranking_bonus = gen->best_small_face_weight * placed_face_value;
+    if (num_empty == gen->best_small_out_rack_size) {
+      ranking_bonus += gen->best_small_out_bonus;
+    }
+    return ranking_bonus;
+  }
+  if (gen->move_sort_type == MOVE_SORT_SCORE) {
+    return 0;
+  }
+  if (gen->number_of_tiles_in_bag > 0) {
+    return leave_map_get_current_value(&gen->leave_map) +
+           gen->peg_adjust_by_tiles_played[num_empty] + span->pat_bound;
+  }
+  return standard_endgame_adjustment(&gen->ld, &gen->player_rack,
+                                     &gen->opponent_rack);
+}
+
+// Solves the exact optimal assignment of sorted `tiles[0..num_empty-1]` to
+// `span->empty_cols[0..num_empty-1]` for MOVE_RECORD_BEST (without PAT):
+// maximizes (equity, score, lexicographically smallest Move.tiles[]).
+static void alpha_dp_best(MoveGen *gen, const AlphaSpan *span,
+                          const MachineLetter *tiles,
+                          Equity split_leave_equity) {
+  const int num_empty = span->num_empty;
+  const uint32_t full_mask = ((uint32_t)1 << num_empty) - 1U;
+  Equity tile_scores[RACK_SIZE];
+  uint32_t tile_slot_masks[RACK_SIZE];
+  bool tile_is_vowel[RACK_SIZE];
+  for (int tile_idx = 0; tile_idx < num_empty; tile_idx++) {
+    const MachineLetter tile = tiles[tile_idx];
+    const MachineLetter unblanked = get_unblanked_machine_letter(tile);
+    tile_scores[tile_idx] = gen->tile_scores[tile];
+    tile_slot_masks[tile_idx] = span->slot_mask[unblanked];
+    tile_is_vowel[tile_idx] =
+        span->has_opening_penalties && ld_get_is_vowel(&gen->ld, unblanked);
+  }
+
+  Equity dp_eq[ALPHA_DP_STATES];
+  Equity dp_sc[ALPHA_DP_STATES];
+  uint8_t dp_choice[ALPHA_DP_STATES];
+  dp_eq[0] = 0;
+  dp_sc[0] = 0;
+
+  for (uint32_t rem_mask = 1; rem_mask <= full_mask; rem_mask++) {
+    const int slot_idx = num_empty - lane_bit_count(rem_mask);
+    const uint32_t slot_bit = (uint32_t)1 << slot_idx;
+    const int eff_mult = span->slot_eff_mult[slot_idx];
+    const Equity vowel_pen = span->slot_vowel_penalty[slot_idx];
+    Equity best_eq = EQUITY_UNDEFINED_VALUE;
+    Equity best_sc = 0;
+    uint8_t best_choice = 0;
+
+    for (uint32_t bits = rem_mask; bits != 0; bits &= bits - 1) {
+      const int tile_idx = lowest_set_bit_index(bits);
+      if (tile_idx > 0 && tiles[tile_idx] == tiles[tile_idx - 1] &&
+          ((rem_mask & ((uint32_t)1 << (tile_idx - 1))) != 0)) {
+        continue;
+      }
+      if ((tile_slot_masks[tile_idx] & slot_bit) == 0) {
+        continue;
+      }
+      const uint32_t sub_mask = rem_mask ^ ((uint32_t)1 << tile_idx);
+      if (dp_eq[sub_mask] == EQUITY_UNDEFINED_VALUE) {
+        continue;
+      }
+      const Equity tile_sc = tile_scores[tile_idx] * eff_mult;
+      const Equity tile_eq =
+          tile_sc + (tile_is_vowel[tile_idx] ? vowel_pen : 0);
+      const Equity cand_eq = tile_eq + dp_eq[sub_mask];
+      const Equity cand_sc = tile_sc + dp_sc[sub_mask];
+      if (best_eq == EQUITY_UNDEFINED_VALUE || cand_eq > best_eq ||
+          (cand_eq == best_eq && cand_sc > best_sc)) {
+        best_eq = cand_eq;
+        best_sc = cand_sc;
+        best_choice = (uint8_t)tile_idx;
+      }
+    }
+    dp_eq[rem_mask] = best_eq;
+    dp_sc[rem_mask] = best_sc;
+    dp_choice[rem_mask] = best_choice;
+  }
+
+  if (dp_eq[full_mask] == EQUITY_UNDEFINED_VALUE) {
+    return;
+  }
+  const Equity total_score = span->base_score + dp_sc[full_mask];
+  const Equity total_equity = alpha_clamp_equity(
+      (int64_t)span->base_score + dp_eq[full_mask] + split_leave_equity);
+  if (!alpha_span_can_beat_reference(gen, span->leftstrip, span->rightstrip,
+                                     num_empty, total_equity, total_score)) {
+    return;
+  }
+  uint32_t cur_mask = full_mask;
+  for (int slot_idx = 0; slot_idx < num_empty; slot_idx++) {
+    const uint8_t chosen_tile_idx = dp_choice[cur_mask];
+    gen->strip[span->empty_cols[slot_idx]] = tiles[chosen_tile_idx];
+    cur_mask ^= (uint32_t)1 << chosen_tile_idx;
+  }
+  update_best_move_or_insert_into_movelist(
+      gen, span->leftstrip, span->rightstrip, GAME_EVENT_TILE_PLACEMENT_MOVE,
+      total_score, gen->current_row_index, span->leftstrip, num_empty, gen->dir,
+      gen->strip);
+}
+
+// Solves the exact optimal assignment of sorted `tiles[0..num_empty-1]` to
+// `span->empty_cols[0..num_empty-1]` for MOVE_RECORD_BEST_SMALL /
+// MOVE_RECORD_BEST_SMALL_FACE: maximizes (score, tiny_move).
+static void alpha_dp_best_small(MoveGen *gen, const AlphaSpan *span,
+                                const MachineLetter *tiles,
+                                Equity split_leave_equity) {
+  const int num_empty = span->num_empty;
+  const uint32_t full_mask = ((uint32_t)1 << num_empty) - 1U;
+  Equity tile_scores[RACK_SIZE];
+  uint32_t tile_slot_masks[RACK_SIZE];
+  uint8_t tile_unblanked[RACK_SIZE];
+  uint8_t tile_is_blank[RACK_SIZE];
+  for (int tile_idx = 0; tile_idx < num_empty; tile_idx++) {
+    const MachineLetter tile = tiles[tile_idx];
+    const MachineLetter unblanked = get_unblanked_machine_letter(tile);
+    tile_scores[tile_idx] = gen->tile_scores[tile];
+    tile_slot_masks[tile_idx] = span->slot_mask[unblanked];
+    tile_unblanked[tile_idx] = unblanked;
+    tile_is_blank[tile_idx] = get_is_blanked(tile) ? 1 : 0;
+  }
+
+  Equity dp_sc[ALPHA_DP_STATES];
+  uint64_t dp_tiny[ALPHA_DP_STATES];
+  uint8_t dp_choice[ALPHA_DP_STATES];
+  dp_sc[0] = 0;
+  dp_tiny[0] = 0;
+
+  for (uint32_t mask = 1; mask <= full_mask; mask++) {
+    const int slot_idx = lane_bit_count(mask) - 1;
+    const uint32_t slot_bit = (uint32_t)1 << slot_idx;
+    const int eff_mult = span->slot_eff_mult[slot_idx];
+    const int tile_shift =
+        SMALL_MOVE_TILES_SHIFT + (SMALL_MOVE_TILE_BITS * slot_idx);
+    const int blank_shift = SMALL_MOVE_BLANKS_SHIFT + slot_idx;
+    Equity best_sc = EQUITY_UNDEFINED_VALUE;
+    uint64_t best_tiny = 0;
+    uint8_t best_choice = 0;
+
+    for (uint32_t bits = mask; bits != 0; bits &= bits - 1) {
+      const int tile_idx = lowest_set_bit_index(bits);
+      if (tile_idx > 0 && tiles[tile_idx] == tiles[tile_idx - 1] &&
+          ((mask & ((uint32_t)1 << (tile_idx - 1))) != 0)) {
+        continue;
+      }
+      if ((tile_slot_masks[tile_idx] & slot_bit) == 0) {
+        continue;
+      }
+      const uint32_t prev_mask = mask ^ ((uint32_t)1 << tile_idx);
+      if (dp_sc[prev_mask] == EQUITY_UNDEFINED_VALUE) {
+        continue;
+      }
+      const Equity cand_sc =
+          dp_sc[prev_mask] + (tile_scores[tile_idx] * eff_mult);
+      const uint64_t cand_tiny =
+          dp_tiny[prev_mask] |
+          ((uint64_t)tile_unblanked[tile_idx] << tile_shift) |
+          ((uint64_t)tile_is_blank[tile_idx] << blank_shift);
+      if (best_sc == EQUITY_UNDEFINED_VALUE || cand_sc > best_sc ||
+          (cand_sc == best_sc && cand_tiny > best_tiny)) {
+        best_sc = cand_sc;
+        best_tiny = cand_tiny;
+        best_choice = (uint8_t)tile_idx;
+      }
+    }
+    dp_sc[mask] = best_sc;
+    dp_tiny[mask] = best_tiny;
+    dp_choice[mask] = best_choice;
+  }
+
+  if (dp_sc[full_mask] == EQUITY_UNDEFINED_VALUE) {
+    return;
+  }
+  const Equity total_score = span->base_score + dp_sc[full_mask];
+  const Equity total_ranking =
+      alpha_clamp_equity((int64_t)total_score + split_leave_equity);
+  if (!alpha_span_can_beat_reference(gen, span->leftstrip, span->rightstrip,
+                                     num_empty, total_ranking, total_score)) {
+    return;
+  }
+  uint32_t cur_mask = full_mask;
+  for (int slot_idx = num_empty - 1; slot_idx >= 0; slot_idx--) {
+    const uint8_t chosen_tile_idx = dp_choice[cur_mask];
+    gen->strip[span->empty_cols[slot_idx]] = tiles[chosen_tile_idx];
+    cur_mask ^= (uint32_t)1 << chosen_tile_idx;
+  }
+  update_best_move_or_insert_into_movelist(
+      gen, span->leftstrip, span->rightstrip, GAME_EVENT_TILE_PLACEMENT_MOVE,
+      total_score, gen->current_row_index, span->leftstrip, num_empty, gen->dir,
+      gen->strip);
+}
+
+static bool alpha_find_one_placement(MoveGen *gen, const AlphaSpan *span,
+                                     AlphaTileGroup *groups, int num_groups,
+                                     const int *slot_order, int depth,
+                                     bool write_strip) {
+  if (depth == span->num_empty) {
+    return true;
+  }
+  const int slot_idx = slot_order[depth];
+  const uint32_t slot_bit = (uint32_t)1 << slot_idx;
+  const int col = span->empty_cols[slot_idx];
+  for (int group_idx = 0; group_idx < num_groups; group_idx++) {
+    if (groups[group_idx].count == 0 ||
+        (groups[group_idx].allowed_slots & slot_bit) == 0) {
+      continue;
+    }
+    groups[group_idx].count--;
+    if (write_strip) {
+      gen->strip[col] = groups[group_idx].tile;
+    }
+    const bool found = alpha_find_one_placement(
+        gen, span, groups, num_groups, slot_order, depth + 1, write_strip);
+    groups[group_idx].count++;
+    if (found) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void alpha_enumerate_permutations(MoveGen *gen,
+                                         const AlphaAnchorContext *ctx,
+                                         const AlphaSpan *span,
+                                         AlphaPermState *perm, int depth,
+                                         Equity current_score,
+                                         Equity current_opening_penalty) {
+  if (gen->threshold_exceeded) {
+    return;
+  }
+  if (depth == span->num_empty) {
+    update_best_move_or_insert_into_movelist(
+        gen, span->leftstrip, span->rightstrip, GAME_EVENT_TILE_PLACEMENT_MOVE,
+        current_score, gen->current_row_index, span->leftstrip, span->num_empty,
+        gen->dir, gen->strip);
+    return;
+  }
+  if (ctx->prune_with_bounds &&
+      gen->cutoff_equity_or_score != EQUITY_INITIAL_VALUE) {
+    Equity rem_score_ub = 0;
+    int rem_idx = 0;
+    for (int group_idx = 0; group_idx < perm->num_groups; group_idx++) {
+      const uint8_t count = perm->groups[group_idx].count;
+      const Equity tile_score = perm->groups[group_idx].tile_score;
+      for (uint8_t copy_idx = 0; copy_idx < count; copy_idx++) {
+        rem_score_ub += tile_score * perm->rem_sorted_mult[depth][rem_idx];
+        rem_idx++;
+      }
+    }
+    const Equity max_score = current_score + rem_score_ub;
+    const Equity max_equity = alpha_clamp_equity(
+        (int64_t)max_score + current_opening_penalty +
+        perm->rem_max_opening_bonus[depth] + perm->split_leave_equity);
+    if (!alpha_span_can_beat_reference(gen, span->leftstrip, span->rightstrip,
+                                       span->num_empty, max_equity,
+                                       max_score)) {
+      return;
+    }
+  }
+  const int slot_idx = perm->slot_order[depth];
+  const uint32_t slot_bit = (uint32_t)1 << slot_idx;
+  const int col = span->empty_cols[slot_idx];
+  const int eff_mult = span->slot_eff_mult[slot_idx];
+  const Equity vowel_pen = span->slot_vowel_penalty[slot_idx];
+  for (int group_idx = 0; group_idx < perm->num_groups; group_idx++) {
+    if (perm->groups[group_idx].count == 0 ||
+        (perm->groups[group_idx].allowed_slots & slot_bit) == 0) {
+      continue;
+    }
+    perm->groups[group_idx].count--;
+    gen->strip[col] = perm->groups[group_idx].tile;
+    const Equity next_score =
+        current_score + (perm->groups[group_idx].tile_score * eff_mult);
+    const Equity next_opening_penalty =
+        current_opening_penalty +
+        (perm->groups[group_idx].is_vowel ? vowel_pen : 0);
+    alpha_enumerate_permutations(gen, ctx, span, perm, depth + 1, next_score,
+                                 next_opening_penalty);
+    perm->groups[group_idx].count++;
+    if (gen->threshold_exceeded) {
+      return;
+    }
+  }
+}
+
+static bool alpha_build_slot_order(const AlphaSpan *span,
+                                   const AlphaTileGroup *groups, int num_groups,
+                                   int *slot_order) {
+  int slot_compat[RACK_SIZE];
+  for (int slot_idx = 0; slot_idx < span->num_empty; slot_idx++) {
+    const uint32_t slot_bit = (uint32_t)1 << slot_idx;
+    int compat = 0;
+    for (int group_idx = 0; group_idx < num_groups; group_idx++) {
+      if ((groups[group_idx].allowed_slots & slot_bit) != 0) {
+        compat += groups[group_idx].count;
+      }
+    }
+    if (compat == 0) {
+      return false;
+    }
+    slot_compat[slot_idx] = compat;
+    slot_order[slot_idx] = slot_idx;
+  }
+  // Order slots by fewest compatible tiles first, then highest effective
+  // multiplier first, then ascending slot index.
+  for (int idx = 1; idx < span->num_empty; idx++) {
+    const int slot_idx = slot_order[idx];
+    int insert_idx = idx;
+    while (insert_idx > 0) {
+      const int prev_slot = slot_order[insert_idx - 1];
+      const bool better =
+          slot_compat[slot_idx] < slot_compat[prev_slot] ||
+          (slot_compat[slot_idx] == slot_compat[prev_slot] &&
+           (span->slot_eff_mult[slot_idx] > span->slot_eff_mult[prev_slot] ||
+            (span->slot_eff_mult[slot_idx] == span->slot_eff_mult[prev_slot] &&
+             span->slot_vowel_penalty[slot_idx] <
+                 span->slot_vowel_penalty[prev_slot])));
+      if (!better) {
+        break;
+      }
+      slot_order[insert_idx] = prev_slot;
+      insert_idx--;
+    }
+    slot_order[insert_idx] = slot_idx;
+  }
+  return true;
+}
+
+static void alpha_take_split_tiles(MoveGen *gen, const AlphaAnchorContext *ctx,
+                                   const AlphaChosenState *chosen) {
+  for (int chosen_idx = 0; chosen_idx < chosen->num_chosen; chosen_idx++) {
+    const MachineLetter ml = chosen->letters[chosen_idx];
+    const int num_blanks =
+        chosen->forced_blanks[chosen_idx] + chosen->extra_blanks[chosen_idx];
+    const int num_nat = chosen->counts[chosen_idx] - num_blanks;
+    for (int copy_idx = 0; copy_idx < num_nat; copy_idx++) {
+      if (ctx->records_leaves) {
+        leave_map_take_letter_and_update_current_index(&gen->leave_map,
+                                                       &gen->player_rack, ml);
+      } else {
+        rack_take_letter(&gen->player_rack, ml);
+      }
+    }
+    for (int copy_idx = 0; copy_idx < num_blanks; copy_idx++) {
+      if (ctx->records_leaves) {
+        leave_map_take_letter_and_update_current_index(
+            &gen->leave_map, &gen->player_rack, BLANK_MACHINE_LETTER);
+      } else {
+        rack_take_letter(&gen->player_rack, BLANK_MACHINE_LETTER);
       }
     }
   }
 }
 
-void go_on_alpha(MoveGen *gen, int current_col, MachineLetter L, int leftstrip,
-                 int rightstrip, bool unique_play, Equity main_word_score,
-                 int word_multiplier, Equity cross_score) {
-  // Handle incremental scoring
-  const BonusSquare bonus_square = gen_cache_get_bonus_square(gen, current_col);
-  int letter_multiplier = 1;
-  int this_word_multiplier = 1;
-  bool fresh_tile = false;
-
-  const bool square_is_empty = gen_cache_is_empty(gen, current_col);
-  MachineLetter ml;
-  if (!square_is_empty) {
-    gen->strip[current_col] = PLAYED_THROUGH_MARKER;
-    ml = gen_cache_get_letter(gen, current_col);
-  } else {
-    gen->strip[current_col] = L;
-    ml = L;
-    fresh_tile = true;
-    this_word_multiplier = bonus_square_get_word_multiplier(bonus_square);
-    letter_multiplier = bonus_square_get_letter_multiplier(bonus_square);
-  }
-
-  const int inc_word_multiplier = this_word_multiplier * word_multiplier;
-
-  const Equity lsm = gen->tile_scores[ml] * letter_multiplier;
-
-  const Equity inc_main_word_score = lsm + main_word_score;
-
-  Equity inc_cross_scores = cross_score;
-
-  if (fresh_tile && gen_cache_get_is_cross_word(gen, current_col)) {
-    inc_cross_scores += (lsm + gen_cache_get_cross_score(gen, current_col)) *
-                        this_word_multiplier;
-  }
-
-  const bool accepts = kwg_accepts_alpha(gen->kwg, &gen->full_player_rack);
-  if (current_col <= gen->current_anchor_col) {
-    if (square_is_empty && gen->dir &&
-        gen_cache_get_cross_set(gen, current_col) == TRIVIAL_CROSS_SET) {
-      unique_play = true;
-    }
-    leftstrip = current_col;
-    bool no_letter_directly_left =
-        (current_col == 0) || gen_cache_is_empty(gen, current_col - 1);
-
-    if (accepts && no_letter_directly_left &&
-        play_is_nonempty_and_nonduplicate(gen->tiles_played, unique_play)) {
-      record_tile_placement_move(gen, leftstrip, rightstrip,
-                                 inc_main_word_score, inc_word_multiplier,
-                                 inc_cross_scores);
-    }
-
-    if (current_col > 0 && current_col - 1 != gen->last_anchor_col) {
-      recursive_gen_alpha(gen, current_col - 1, leftstrip, rightstrip,
-                          unique_play, inc_main_word_score, inc_word_multiplier,
-                          inc_cross_scores);
-    }
-
-    // rightx only tells you which tiles can go to the right of a string which
-    // begins a word. So it can only filter here if no tiles have been played
-    // so far. If gen->tiles_played is 0, this recursive_gen call would be
-    // placing the first tile of a play and continuing to the right.
-    if ((gen->tiles_played != 0) ||
-        (gen->anchor_right_extension_set & gen->rack_cross_set) != 0) {
-      if (no_letter_directly_left && gen->current_anchor_col < BOARD_DIM - 1) {
-        recursive_gen_alpha(gen, gen->current_anchor_col + 1, leftstrip,
-                            rightstrip, unique_play, inc_main_word_score,
-                            inc_word_multiplier, inc_cross_scores);
+static void alpha_restore_split_tiles(MoveGen *gen,
+                                      const AlphaAnchorContext *ctx,
+                                      const AlphaChosenState *chosen) {
+  for (int chosen_idx = chosen->num_chosen - 1; chosen_idx >= 0; chosen_idx--) {
+    const MachineLetter ml = chosen->letters[chosen_idx];
+    const int num_blanks =
+        chosen->forced_blanks[chosen_idx] + chosen->extra_blanks[chosen_idx];
+    const int num_nat = chosen->counts[chosen_idx] - num_blanks;
+    for (int copy_idx = 0; copy_idx < num_blanks; copy_idx++) {
+      if (ctx->records_leaves) {
+        leave_map_add_letter_and_update_current_index(
+            &gen->leave_map, &gen->player_rack, BLANK_MACHINE_LETTER);
+      } else {
+        rack_add_letter(&gen->player_rack, BLANK_MACHINE_LETTER);
       }
     }
+    for (int copy_idx = 0; copy_idx < num_nat; copy_idx++) {
+      if (ctx->records_leaves) {
+        leave_map_add_letter_and_update_current_index(&gen->leave_map,
+                                                      &gen->player_rack, ml);
+      } else {
+        rack_add_letter(&gen->player_rack, ml);
+      }
+    }
+  }
+}
+
+static void alpha_record_split(MoveGen *gen, const AlphaAnchorContext *ctx,
+                               const AlphaSpan *span,
+                               const AlphaChosenState *chosen) {
+  const int num_empty = span->num_empty;
+  if (gen->move_record_type == MOVE_RECORD_TILES_PLAYED) {
+    uint64_t split_bv = 0;
+    for (int chosen_idx = 0; chosen_idx < chosen->num_chosen; chosen_idx++) {
+      const int num_blanks =
+          chosen->forced_blanks[chosen_idx] + chosen->extra_blanks[chosen_idx];
+      const int num_nat = chosen->counts[chosen_idx] - num_blanks;
+      if (num_nat > 0) {
+        split_bv |= (uint64_t)1 << chosen->letters[chosen_idx];
+      }
+      if (num_blanks > 0) {
+        split_bv |= (uint64_t)1 << BLANK_MACHINE_LETTER;
+      }
+    }
+    if ((split_bv & ~gen->tiles_played_bv) == 0) {
+      return;
+    }
+  }
+
+  // Build tile array sorted in ascending MachineLetter order (all natural
+  // letters < all blanked letters because BLANK_MASK = 0x80).
+  MachineLetter tiles[RACK_SIZE];
+  int tile_pos = 0;
+  for (int chosen_idx = 0; chosen_idx < chosen->num_chosen; chosen_idx++) {
+    const MachineLetter ml = chosen->letters[chosen_idx];
+    const int num_blanks =
+        chosen->forced_blanks[chosen_idx] + chosen->extra_blanks[chosen_idx];
+    const int num_nat = chosen->counts[chosen_idx] - num_blanks;
+    for (int copy_idx = 0; copy_idx < num_nat; copy_idx++) {
+      tiles[tile_pos++] = ml;
+    }
+  }
+  for (int chosen_idx = 0; chosen_idx < chosen->num_chosen; chosen_idx++) {
+    const MachineLetter ml = chosen->letters[chosen_idx];
+    const int num_blanks =
+        chosen->forced_blanks[chosen_idx] + chosen->extra_blanks[chosen_idx];
+    const MachineLetter blanked = get_blanked_machine_letter(ml);
+    for (int copy_idx = 0; copy_idx < num_blanks; copy_idx++) {
+      tiles[tile_pos++] = blanked;
+    }
+  }
+  assert(tile_pos == num_empty);
+
+  alpha_take_split_tiles(gen, ctx, chosen);
+  gen->tiles_played = num_empty;
+
+  const Equity split_leave_equity =
+      alpha_compute_split_leave_equity(gen, span, tiles, num_empty);
+
+  bool skip_split = false;
+  if (ctx->prune_with_bounds &&
+      gen->cutoff_equity_or_score != EQUITY_INITIAL_VALUE) {
+    Equity sorted_tile_scores[RACK_SIZE];
+    for (int tile_idx = 0; tile_idx < num_empty; tile_idx++) {
+      sorted_tile_scores[tile_idx] = gen->tile_scores[tiles[tile_idx]];
+    }
+    alpha_sort_equities_desc(sorted_tile_scores, num_empty);
+    Equity split_score_ub = span->base_score;
+    for (int slot_idx = 0; slot_idx < num_empty; slot_idx++) {
+      split_score_ub +=
+          sorted_tile_scores[slot_idx] * span->sorted_eff_mult[slot_idx];
+    }
+    const Equity split_equity_ub = alpha_clamp_equity(
+        (int64_t)split_score_ub + span->max_opening_bonus + split_leave_equity);
+    if (!alpha_span_can_beat_reference(gen, span->leftstrip, span->rightstrip,
+                                       num_empty, split_equity_ub,
+                                       split_score_ub)) {
+      skip_split = true;
+    }
+  }
+
+  if (!skip_split) {
+    if (ctx->use_dp_best) {
+      alpha_dp_best(gen, span, tiles, split_leave_equity);
+    } else if (ctx->use_dp_best_small) {
+      alpha_dp_best_small(gen, span, tiles, split_leave_equity);
+    } else {
+      AlphaPermState perm;
+      perm.num_groups = 0;
+      perm.split_leave_equity = split_leave_equity;
+      for (int tile_idx = 0; tile_idx < num_empty; tile_idx++) {
+        const MachineLetter tile = tiles[tile_idx];
+        if (perm.num_groups > 0 &&
+            perm.groups[perm.num_groups - 1].tile == tile) {
+          perm.groups[perm.num_groups - 1].count++;
+        } else {
+          const MachineLetter unblanked = get_unblanked_machine_letter(tile);
+          perm.groups[perm.num_groups] = (AlphaTileGroup){
+              .tile = tile,
+              .count = 1,
+              .allowed_slots = span->slot_mask[unblanked],
+              .tile_score = gen->tile_scores[tile],
+              .is_vowel = span->has_opening_penalties &&
+                          ld_get_is_vowel(&gen->ld, unblanked),
+          };
+          perm.num_groups++;
+        }
+      }
+      // Sort groups by descending tile_score so remaining-score upper bounds
+      // need no sorting inside the permutation search.
+      for (int idx = 1; idx < perm.num_groups; idx++) {
+        const AlphaTileGroup group = perm.groups[idx];
+        int insert_idx = idx;
+        while (insert_idx > 0 &&
+               perm.groups[insert_idx - 1].tile_score < group.tile_score) {
+          perm.groups[insert_idx] = perm.groups[insert_idx - 1];
+          insert_idx--;
+        }
+        perm.groups[insert_idx] = group;
+      }
+
+      if (alpha_build_slot_order(span, perm.groups, perm.num_groups,
+                                 perm.slot_order)) {
+        if (gen->move_record_type == MOVE_RECORD_TILES_PLAYED) {
+          if (alpha_find_one_placement(gen, span, perm.groups, perm.num_groups,
+                                       perm.slot_order, 0, true)) {
+            update_best_move_or_insert_into_movelist(
+                gen, span->leftstrip, span->rightstrip,
+                GAME_EVENT_TILE_PLACEMENT_MOVE, span->base_score,
+                gen->current_row_index, span->leftstrip, num_empty, gen->dir,
+                gen->strip);
+          }
+        } else {
+          if (ctx->prune_with_bounds) {
+            for (int depth = 0; depth <= num_empty; depth++) {
+              const int rem = num_empty - depth;
+              Equity open_bonus = 0;
+              for (int rem_idx = 0; rem_idx < rem; rem_idx++) {
+                const int slot_idx = perm.slot_order[depth + rem_idx];
+                perm.rem_sorted_mult[depth][rem_idx] =
+                    span->slot_eff_mult[slot_idx];
+                if (span->slot_vowel_penalty[slot_idx] > 0) {
+                  open_bonus += span->slot_vowel_penalty[slot_idx];
+                }
+              }
+              alpha_sort_ints_desc(perm.rem_sorted_mult[depth], rem);
+              perm.rem_max_opening_bonus[depth] = open_bonus;
+            }
+          }
+          alpha_enumerate_permutations(gen, ctx, span, &perm, 0,
+                                       span->base_score, 0);
+        }
+      }
+    }
+  }
+
+  gen->tiles_played = 0;
+  alpha_restore_split_tiles(gen, ctx, chosen);
+}
+
+static void alpha_enumerate_splits(MoveGen *gen, const AlphaAnchorContext *ctx,
+                                   const AlphaSpan *span,
+                                   AlphaChosenState *chosen, int chosen_idx,
+                                   int spare_blanks_left) {
+  if (gen->threshold_exceeded) {
+    return;
+  }
+  if (chosen_idx == chosen->num_chosen) {
+    alpha_record_split(gen, ctx, span, chosen);
+    return;
+  }
+  int max_extra = chosen->max_extra_blanks[chosen_idx];
+  if (spare_blanks_left < max_extra) {
+    max_extra = spare_blanks_left;
+  }
+  for (int extra = 0; extra <= max_extra; extra++) {
+    chosen->extra_blanks[chosen_idx] = (uint8_t)extra;
+    alpha_enumerate_splits(gen, ctx, span, chosen, chosen_idx + 1,
+                           spare_blanks_left - extra);
+    if (gen->threshold_exceeded) {
+      return;
+    }
+  }
+}
+
+static void alpha_on_accepting_alphagram(MoveGen *gen,
+                                         const AlphaAnchorContext *ctx,
+                                         const AlphaSpan *span,
+                                         AlphaChosenState *chosen,
+                                         int spare_blanks) {
+  if (spare_blanks == 0) {
+    for (int chosen_idx = 0; chosen_idx < chosen->num_chosen; chosen_idx++) {
+      chosen->extra_blanks[chosen_idx] = 0;
+    }
+    alpha_record_split(gen, ctx, span, chosen);
+    return;
+  }
+  if (span->has_restricted_slot) {
+    AlphaTileGroup groups[RACK_SIZE];
+    for (int chosen_idx = 0; chosen_idx < chosen->num_chosen; chosen_idx++) {
+      const MachineLetter ml = chosen->letters[chosen_idx];
+      groups[chosen_idx] = (AlphaTileGroup){
+          .tile = ml,
+          .count = chosen->counts[chosen_idx],
+          .allowed_slots = span->slot_mask[ml],
+          .tile_score = 0,
+          .is_vowel = false,
+      };
+    }
+    int slot_order[RACK_SIZE];
+    if (!alpha_build_slot_order(span, groups, chosen->num_chosen, slot_order) ||
+        !alpha_find_one_placement(gen, span, groups, chosen->num_chosen,
+                                  slot_order, 0, false)) {
+      return;
+    }
+  }
+  alpha_enumerate_splits(gen, ctx, span, chosen, 0, spare_blanks);
+}
+
+static void alpha_kwg_walk(MoveGen *gen, const AlphaAnchorContext *ctx,
+                           const AlphaSpan *span, AlphaChosenState *chosen,
+                           uint32_t node_index, int min_ml, int empty_left,
+                           int blanks_left, uint32_t union_slots);
+
+static void alpha_kwg_walk_tile(MoveGen *gen, const AlphaAnchorContext *ctx,
+                                const AlphaSpan *span, AlphaChosenState *chosen,
+                                uint32_t first_node, int tile, int empty_left,
+                                int blanks_left, uint32_t union_slots) {
+  const int pt_count = span->pt_counts[tile];
+  uint32_t cur_node = first_node;
+  for (int copy_idx = 1; copy_idx < pt_count; copy_idx++) {
+    cur_node = kwg_seek(gen->kwg, cur_node, (MachineLetter)tile);
+    if (cur_node == 0) {
+      return;
+    }
+  }
+
+  if (pt_count > 0 &&
+      empty_left <= (int)ctx->rack_suffix_nat[tile + 1] + blanks_left) {
+    alpha_kwg_walk(gen, ctx, span, chosen, cur_node, tile + 1, empty_left,
+                   blanks_left, union_slots);
+    if (gen->threshold_exceeded) {
+      return;
+    }
+  }
+
+  const int avail_nat = ctx->rack_counts[tile];
+  int max_rack = span->max_placeable[tile];
+  if (empty_left < max_rack) {
+    max_rack = empty_left;
+  }
+  if (avail_nat + blanks_left < max_rack) {
+    max_rack = avail_nat + blanks_left;
+  }
+  if (max_rack <= 0) {
+    return;
+  }
+
+  const uint32_t new_union = union_slots | span->slot_mask[tile];
+  const int union_slots_count = lane_bit_count(new_union);
+  const int chosen_idx = chosen->num_chosen;
+  chosen->letters[chosen_idx] = (MachineLetter)tile;
+  chosen->num_chosen = chosen_idx + 1;
+
+  for (int rack_count = 1; rack_count <= max_rack; rack_count++) {
+    if (pt_count > 0 || rack_count > 1) {
+      cur_node = kwg_seek(gen->kwg, cur_node, (MachineLetter)tile);
+      if (cur_node == 0) {
+        break;
+      }
+    }
+    const int new_empty = empty_left - rack_count;
+    if (union_slots_count < span->num_empty - new_empty) {
+      break;
+    }
+    const int forced = rack_count > avail_nat ? rack_count - avail_nat : 0;
+    const int new_blanks = blanks_left - forced;
+    if (new_empty > (int)ctx->rack_suffix_nat[tile + 1] + new_blanks) {
+      continue;
+    }
+    chosen->counts[chosen_idx] = (uint8_t)rack_count;
+    chosen->forced_blanks[chosen_idx] = (uint8_t)forced;
+    chosen->max_extra_blanks[chosen_idx] = (uint8_t)(rack_count - forced);
+    alpha_kwg_walk(gen, ctx, span, chosen, cur_node, tile + 1, new_empty,
+                   new_blanks, new_union);
+    if (gen->threshold_exceeded) {
+      break;
+    }
+  }
+  chosen->num_chosen = chosen_idx;
+}
+
+static void alpha_kwg_walk(MoveGen *gen, const AlphaAnchorContext *ctx,
+                           const AlphaSpan *span, AlphaChosenState *chosen,
+                           uint32_t node_index, int min_ml, int empty_left,
+                           int blanks_left, uint32_t union_slots) {
+  if (gen->threshold_exceeded) {
+    return;
+  }
+  if (empty_left == 0) {
+    uint32_t cur_node = node_index;
+    int pt_ml = span->next_pt_ml[min_ml];
+    while (pt_ml < ctx->ld_size) {
+      const uint8_t pt_count = span->pt_counts[pt_ml];
+      for (uint8_t copy_idx = 0; copy_idx < pt_count; copy_idx++) {
+        cur_node = kwg_seek(gen->kwg, cur_node, (MachineLetter)pt_ml);
+        if (cur_node == 0) {
+          return;
+        }
+      }
+      pt_ml = span->next_pt_ml[pt_ml + 1];
+    }
+    if (cur_node != 0 && kwg_node_accepts(kwg_node(gen->kwg, cur_node))) {
+      alpha_on_accepting_alphagram(gen, ctx, span, chosen, blanks_left);
+    }
+    return;
+  }
+
+  const uint32_t child_list =
+      kwg_node_arc_index(kwg_node(gen->kwg, node_index));
+  if (child_list == 0) {
+    return;
+  }
+  const int next_pt = span->next_pt_ml[min_ml];
+  const int upper_ml = next_pt < ctx->ld_size ? next_pt : ctx->ld_size - 1;
+  if (min_ml > upper_ml) {
+    return;
+  }
+
+  uint64_t candidate_mask = blanks_left > 0
+                                ? span->any_slot_letters
+                                : (span->any_slot_letters & ctx->rack_nat_mask);
+  if (next_pt < ctx->ld_size) {
+    candidate_mask |= (uint64_t)1 << next_pt;
+  }
+  const uint64_t up_mask =
+      upper_ml >= 63 ? UINT64_MAX : (((uint64_t)1 << (upper_ml + 1)) - 1);
+  const uint64_t lo_mask = ~(((uint64_t)1 << min_ml) - 1);
+  candidate_mask &= up_mask & lo_mask;
+  if (candidate_mask == 0) {
+    return;
+  }
+
+  if (gen->kwg->sibling_tiles != NULL) {
+    const uint64_t list_tiles = kwg_get_sibling_tiles(gen->kwg)[child_list];
+    uint64_t active = list_tiles & candidate_mask;
+    for (; active != 0; active &= active - 1) {
+      const int tile = lowest_set_bit_index_64(active);
+      if (empty_left > (int)ctx->rack_suffix_nat[tile] + blanks_left) {
+        break;
+      }
+      const uint64_t tile_bit = (uint64_t)1 << tile;
+      const uint32_t first_node =
+          child_list + (uint32_t)kwg_bit_count_64(list_tiles & (tile_bit - 1));
+      alpha_kwg_walk_tile(gen, ctx, span, chosen, first_node, tile, empty_left,
+                          blanks_left, union_slots);
+      if (gen->threshold_exceeded) {
+        return;
+      }
+    }
+    return;
+  }
+
+  uint32_t cur_child = child_list;
+  for (;;) {
+    const uint32_t node = kwg_node(gen->kwg, cur_child);
+    const uint32_t tile_u32 = kwg_node_tile(node);
+    if (tile_u32 >= (uint32_t)ctx->ld_size || (int)tile_u32 > upper_ml) {
+      break;
+    }
+    const int tile = (int)tile_u32;
+    if (tile >= min_ml && ((candidate_mask >> tile) & 1ULL) != 0) {
+      if (empty_left > (int)ctx->rack_suffix_nat[tile] + blanks_left) {
+        break;
+      }
+      alpha_kwg_walk_tile(gen, ctx, span, chosen, cur_child, tile, empty_left,
+                          blanks_left, union_slots);
+      if (gen->threshold_exceeded) {
+        return;
+      }
+    }
+    if (kwg_node_is_end(node)) {
+      break;
+    }
+    cur_child++;
+  }
+}
+
+static bool alpha_compute_span_bounds(const MoveGen *gen,
+                                      const AlphaAnchorContext *ctx,
+                                      int leftstrip, int rightstrip,
+                                      int num_empty, Equity *out_max_equity,
+                                      Equity *out_max_score) {
+  int word_multiplier = 1;
+  Equity pt_main_score = 0;
+  Equity hooked_cross_total = 0;
+  int empty_letter_mult[RACK_SIZE];
+  int empty_word_mult[RACK_SIZE];
+  bool empty_is_cw[RACK_SIZE];
+  int empty_cols[RACK_SIZE];
+  int slot_idx = 0;
+  bool span_unique = gen->dir == BOARD_HORIZONTAL_DIRECTION;
+
+  for (int col = leftstrip; col <= rightstrip; col++) {
+    const MachineLetter board_letter = gen_cache_get_letter(gen, col);
+    if (board_letter != ALPHABET_EMPTY_SQUARE_MARKER) {
+      pt_main_score += gen->tile_scores[board_letter];
+    } else {
+      if (gen->dir && gen_cache_get_cross_set(gen, col) == TRIVIAL_CROSS_SET) {
+        span_unique = true;
+      }
+      const BonusSquare bonus_square = gen_cache_get_bonus_square(gen, col);
+      const int letter_mult = bonus_square_get_letter_multiplier(bonus_square);
+      const int this_word_mult = bonus_square_get_word_multiplier(bonus_square);
+      const bool is_cw = gen_cache_get_is_cross_word(gen, col);
+      word_multiplier *= this_word_mult;
+      if (is_cw) {
+        hooked_cross_total +=
+            gen_cache_get_cross_score(gen, col) * this_word_mult;
+      }
+      empty_letter_mult[slot_idx] = letter_mult;
+      empty_word_mult[slot_idx] = this_word_mult;
+      empty_is_cw[slot_idx] = is_cw;
+      empty_cols[slot_idx] = col;
+      slot_idx++;
+    }
+  }
+  assert(slot_idx == num_empty);
+  if (!play_is_nonempty_and_nonduplicate(num_empty, span_unique)) {
+    return false;
+  }
+  if (!ctx->prune_with_bounds) {
+    *out_max_equity = EQUITY_MAX_VALUE;
+    *out_max_score = EQUITY_MAX_VALUE;
+    return true;
+  }
+
+  int sorted_eff_mult[RACK_SIZE];
+  for (int idx = 0; idx < num_empty; idx++) {
+    sorted_eff_mult[idx] =
+        (empty_letter_mult[idx] * word_multiplier) +
+        (empty_is_cw[idx] ? empty_letter_mult[idx] * empty_word_mult[idx] : 0);
+  }
+  alpha_sort_ints_desc(sorted_eff_mult, num_empty);
+
+  const Equity *desc_scores = gen_sorted_rack_scores(gen);
+  Equity max_score = (pt_main_score * word_multiplier) + hooked_cross_total +
+                     (num_empty == RACK_SIZE ? gen->bingo_bonus : 0);
+  for (int idx = 0; idx < num_empty; idx++) {
+    max_score += desc_scores[idx] * sorted_eff_mult[idx];
+  }
+
+  int64_t max_equity = max_score;
+  if (move_record_type_is_best_small(gen->move_record_type)) {
+    max_equity += gen->best_small_bound_bonuses[num_empty];
+  } else if (gen->move_sort_type == MOVE_SORT_EQUITY) {
+    max_equity +=
+        (int64_t)gen->shadow_equity_by_tiles_played[num_empty] + ctx->pat_bound;
+    if (gen->board_number_of_tiles_played == 0) {
+      const int offset = board_is_dir_vertical(gen->dir) ? BOARD_DIM : 0;
+      const uint32_t pat_classes =
+          pat_eval_context_get_active_classes(gen->pat_ctx);
+      const bool skip_word = (pat_classes & PAT_CLASS_MASK_WORD_MULT) != 0;
+      const bool skip_letter = (pat_classes & PAT_CLASS_MASK_LETTER_MULT) != 0;
+      for (int idx = 0; idx < num_empty; idx++) {
+        Equity pen = 0;
+        if (!skip_word) {
+          pen += gen->opening_move_word_penalties[offset + empty_cols[idx]];
+        }
+        if (!skip_letter) {
+          pen += gen->opening_move_letter_penalties[offset + empty_cols[idx]];
+        }
+        if (pen > 0) {
+          max_equity += pen;
+        }
+      }
+    }
+  }
+  *out_max_score = max_score;
+  *out_max_equity = alpha_clamp_equity(max_equity);
+  return true;
+}
+
+static void alpha_gen_span(MoveGen *gen, const AlphaAnchorContext *ctx,
+                           int leftstrip, int rightstrip) {
+  AlphaSpan span;
+  span.leftstrip = leftstrip;
+  span.rightstrip = rightstrip;
+  span.num_empty = 0;
+  span.word_multiplier = 1;
+  span.pat_bound = ctx->pat_bound;
+  span.max_opening_bonus = 0;
+  span.has_opening_penalties = gen->board_number_of_tiles_played == 0 &&
+                               gen->move_sort_type == MOVE_SORT_EQUITY &&
+                               ctx->records_leaves;
+  span.has_restricted_slot = false;
+  span.any_slot_letters = 0;
+  memset(span.pt_counts, 0, (size_t)ctx->ld_size * sizeof(span.pt_counts[0]));
+
+  Equity pt_main_score = 0;
+  Equity hooked_cross_total = 0;
+  int empty_letter_mult[RACK_SIZE];
+  int empty_word_mult[RACK_SIZE];
+  bool empty_is_cw[RACK_SIZE];
+  uint64_t slot_cross_sets[RACK_SIZE];
+  const uint64_t all_letters_mask =
+      (((uint64_t)1 << ctx->ld_size) - 1) & ~(uint64_t)1;
+
+  for (int col = leftstrip; col <= rightstrip; col++) {
+    const MachineLetter board_letter = gen_cache_get_letter(gen, col);
+    if (board_letter != ALPHABET_EMPTY_SQUARE_MARKER) {
+      gen->strip[col] = PLAYED_THROUGH_MARKER;
+      pt_main_score += gen->tile_scores[board_letter];
+      span.pt_counts[get_unblanked_machine_letter(board_letter)]++;
+    } else {
+      const int slot_idx = span.num_empty++;
+      const BonusSquare bonus_square = gen_cache_get_bonus_square(gen, col);
+      const int letter_mult = bonus_square_get_letter_multiplier(bonus_square);
+      const int this_word_mult = bonus_square_get_word_multiplier(bonus_square);
+      const bool is_cw = gen_cache_get_is_cross_word(gen, col);
+      span.word_multiplier *= this_word_mult;
+      if (is_cw) {
+        hooked_cross_total +=
+            gen_cache_get_cross_score(gen, col) * this_word_mult;
+      }
+      span.empty_cols[slot_idx] = col;
+      empty_letter_mult[slot_idx] = letter_mult;
+      empty_word_mult[slot_idx] = this_word_mult;
+      empty_is_cw[slot_idx] = is_cw;
+      const uint64_t letters =
+          gen_cache_get_cross_set(gen, col) & all_letters_mask;
+      slot_cross_sets[slot_idx] = letters;
+      span.any_slot_letters |= letters;
+      if (letters != all_letters_mask) {
+        span.has_restricted_slot = true;
+      }
+    }
+  }
+
+  span.base_score = pt_main_score * span.word_multiplier + hooked_cross_total +
+                    (span.num_empty == RACK_SIZE ? gen->bingo_bonus : 0);
+
+  const int opening_offset = board_is_dir_vertical(gen->dir) ? BOARD_DIM : 0;
+  const uint32_t pat_classes =
+      pat_eval_context_get_active_classes(gen->pat_ctx);
+  const bool skip_word_pen = (pat_classes & PAT_CLASS_MASK_WORD_MULT) != 0;
+  const bool skip_letter_pen = (pat_classes & PAT_CLASS_MASK_LETTER_MULT) != 0;
+
+  for (int slot_idx = 0; slot_idx < span.num_empty; slot_idx++) {
+    const int eff_mult = (empty_letter_mult[slot_idx] * span.word_multiplier) +
+                         (empty_is_cw[slot_idx] ? empty_letter_mult[slot_idx] *
+                                                      empty_word_mult[slot_idx]
+                                                : 0);
+    span.slot_eff_mult[slot_idx] = eff_mult;
+    span.sorted_eff_mult[slot_idx] = eff_mult;
+    if (span.has_opening_penalties) {
+      Equity pen = 0;
+      const int col = span.empty_cols[slot_idx];
+      if (!skip_word_pen) {
+        pen += gen->opening_move_word_penalties[opening_offset + col];
+      }
+      if (!skip_letter_pen) {
+        pen += gen->opening_move_letter_penalties[opening_offset + col];
+      }
+      span.slot_vowel_penalty[slot_idx] = pen;
+      if (pen > 0) {
+        span.max_opening_bonus += pen;
+      }
+    } else {
+      span.slot_vowel_penalty[slot_idx] = 0;
+    }
+  }
+  alpha_sort_ints_desc(span.sorted_eff_mult, span.num_empty);
+
+  const uint32_t full_slot_mask = ((uint32_t)1 << span.num_empty) - 1U;
+  if (!span.has_restricted_slot) {
+    for (int ml = 1; ml < ctx->ld_size; ml++) {
+      span.slot_mask[ml] = full_slot_mask;
+      span.max_placeable[ml] = (uint8_t)span.num_empty;
+    }
   } else {
-    if (square_is_empty && !unique_play && gen->dir &&
-        gen_cache_get_cross_set(gen, current_col) == TRIVIAL_CROSS_SET) {
-      unique_play = true;
+    uint32_t open_slot_mask = 0;
+    for (int slot_idx = 0; slot_idx < span.num_empty; slot_idx++) {
+      if (slot_cross_sets[slot_idx] == all_letters_mask) {
+        open_slot_mask |= (uint32_t)1 << slot_idx;
+      }
     }
-    rightstrip = current_col;
-    bool no_letter_directly_right = (current_col == BOARD_DIM - 1) ||
-                                    gen_cache_is_empty(gen, current_col + 1);
+    const uint8_t open_count = (uint8_t)lane_bit_count(open_slot_mask);
+    for (int ml = 1; ml < ctx->ld_size; ml++) {
+      span.slot_mask[ml] = open_slot_mask;
+      span.max_placeable[ml] = open_count;
+    }
+    for (int slot_idx = 0; slot_idx < span.num_empty; slot_idx++) {
+      uint64_t letters = slot_cross_sets[slot_idx];
+      if (letters == all_letters_mask) {
+        continue;
+      }
+      const uint32_t slot_bit = (uint32_t)1 << slot_idx;
+      for (; letters != 0; letters &= letters - 1) {
+        const int ml = lowest_set_bit_index_64(letters);
+        span.slot_mask[ml] |= slot_bit;
+        span.max_placeable[ml]++;
+      }
+    }
+  }
 
-    if (accepts && no_letter_directly_right &&
-        play_is_nonempty_and_nonduplicate(gen->tiles_played, unique_play)) {
-      record_tile_placement_move(gen, leftstrip, rightstrip,
-                                 inc_main_word_score, inc_word_multiplier,
-                                 inc_cross_scores);
-    }
+  span.next_pt_ml[ctx->ld_size] = (uint8_t)ctx->ld_size;
+  for (int ml = ctx->ld_size - 1; ml >= 0; ml--) {
+    span.next_pt_ml[ml] =
+        span.pt_counts[ml] > 0 ? (uint8_t)ml : span.next_pt_ml[ml + 1];
+  }
 
-    if (current_col < BOARD_DIM - 1) {
-      recursive_gen_alpha(gen, current_col + 1, leftstrip, rightstrip,
-                          unique_play, inc_main_word_score, inc_word_multiplier,
-                          inc_cross_scores);
+  AlphaChosenState chosen;
+  chosen.num_chosen = 0;
+  alpha_kwg_walk(gen, ctx, &span, &chosen, 0, 1, span.num_empty,
+                 ctx->total_blanks, 0);
+}
+
+static void alpha_gen_anchor(MoveGen *gen) {
+  if (gen->threshold_exceeded) {
+    return;
+  }
+  const int rack_tiles = rack_get_total_letters(&gen->player_rack);
+  if (rack_tiles == 0) {
+    return;
+  }
+
+  AlphaAnchorContext ctx;
+  ctx.ld_size = ld_get_size(&gen->ld);
+  if (ctx.ld_size <= 0 || ctx.ld_size > MAX_ALPHABET_SIZE) {
+    return;
+  }
+  ctx.rack_tiles = rack_tiles;
+  ctx.total_blanks = rack_get_letter(&gen->player_rack, BLANK_MACHINE_LETTER);
+  ctx.records_leaves = alpha_records_leaves(gen);
+  ctx.use_dp_best =
+      gen->move_record_type == MOVE_RECORD_BEST && !gen_pat_is_active(gen);
+  ctx.use_dp_best_small = move_record_type_is_best_small(gen->move_record_type);
+  ctx.prune_with_bounds = !gen_uses_unordered_moves(gen);
+  ctx.pat_bound = ctx.records_leaves && gen->move_sort_type == MOVE_SORT_EQUITY
+                      ? pat_eval_lane_penalty_bound(gen->pat_ctx, gen->dir,
+                                                    gen->current_row_index)
+                      : 0;
+  ctx.rack_nat_mask = 0;
+  ctx.rack_counts[0] = 0;
+  for (int ml = 1; ml < ctx.ld_size; ml++) {
+    const uint8_t count = (uint8_t)rack_get_letter(&gen->player_rack, ml);
+    ctx.rack_counts[ml] = count;
+    if (count > 0) {
+      ctx.rack_nat_mask |= (uint64_t)1 << ml;
     }
+  }
+  ctx.rack_suffix_nat[ctx.ld_size] = 0;
+  for (int ml = ctx.ld_size - 1; ml >= 0; ml--) {
+    ctx.rack_suffix_nat[ml] =
+        (uint8_t)(ctx.rack_suffix_nat[ml + 1] + ctx.rack_counts[ml]);
+  }
+
+  const int anchor_col = gen->current_anchor_col;
+  const int min_left = gen->last_anchor_col == INITIAL_LAST_ANCHOR_COL
+                           ? 0
+                           : gen->last_anchor_col + 1;
+
+  int valid_lefts[RACK_SIZE + 1];
+  int valid_left_empties[RACK_SIZE + 1];
+  int num_valid_lefts = 0;
+  int left_empty = 0;
+  for (int col = anchor_col; col >= min_left; col--) {
+    if (gen_cache_is_empty(gen, col)) {
+      if (left_empty == rack_tiles || !alpha_square_allows_rack(gen, col)) {
+        break;
+      }
+      left_empty++;
+    }
+    if (col == 0 || gen_cache_is_empty(gen, col - 1)) {
+      valid_lefts[num_valid_lefts] = col;
+      valid_left_empties[num_valid_lefts] = left_empty;
+      num_valid_lefts++;
+    }
+  }
+
+  AlphaSpanCandidate candidates[ALPHA_MAX_SPANS];
+  int num_candidates = 0;
+  const bool allow_empty_left_right_ext =
+      (gen->anchor_right_extension_set & gen->rack_cross_set) != 0;
+
+  for (int left_idx = 0; left_idx < num_valid_lefts; left_idx++) {
+    const int leftstrip = valid_lefts[left_idx];
+    const int base_empty = valid_left_empties[left_idx];
+    if (base_empty > 0 && (anchor_col == BOARD_DIM - 1 ||
+                           gen_cache_is_empty(gen, anchor_col + 1))) {
+      Equity max_equity = 0;
+      Equity max_score = 0;
+      if (alpha_compute_span_bounds(gen, &ctx, leftstrip, anchor_col,
+                                    base_empty, &max_equity, &max_score) &&
+          (!ctx.prune_with_bounds ||
+           alpha_span_can_beat_reference(gen, leftstrip, anchor_col, base_empty,
+                                         max_equity, max_score))) {
+        assert(num_candidates < ALPHA_MAX_SPANS);
+        candidates[num_candidates++] = (AlphaSpanCandidate){
+            .leftstrip = (uint8_t)leftstrip,
+            .rightstrip = (uint8_t)anchor_col,
+            .num_empty = (uint8_t)base_empty,
+            .max_equity = max_equity,
+            .max_score = max_score,
+        };
+      }
+    }
+    if (anchor_col < BOARD_DIM - 1 &&
+        (base_empty > 0 || allow_empty_left_right_ext)) {
+      int total_empty = base_empty;
+      for (int col = anchor_col + 1; col < BOARD_DIM; col++) {
+        if (gen_cache_is_empty(gen, col)) {
+          if (total_empty == rack_tiles ||
+              !alpha_square_allows_rack(gen, col)) {
+            break;
+          }
+          total_empty++;
+        }
+        if (total_empty > 0 &&
+            (col == BOARD_DIM - 1 || gen_cache_is_empty(gen, col + 1))) {
+          Equity max_equity = 0;
+          Equity max_score = 0;
+          if (alpha_compute_span_bounds(gen, &ctx, leftstrip, col, total_empty,
+                                        &max_equity, &max_score) &&
+              (!ctx.prune_with_bounds ||
+               alpha_span_can_beat_reference(gen, leftstrip, col, total_empty,
+                                             max_equity, max_score))) {
+            assert(num_candidates < ALPHA_MAX_SPANS);
+            candidates[num_candidates++] = (AlphaSpanCandidate){
+                .leftstrip = (uint8_t)leftstrip,
+                .rightstrip = (uint8_t)col,
+                .num_empty = (uint8_t)total_empty,
+                .max_equity = max_equity,
+                .max_score = max_score,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  // Sort spans by descending max_equity (tie-break: descending max_score,
+  // ascending leftstrip, descending rightstrip) so the highest-potential spans
+  // tighten cutoffs first and prune lower-value spans before touching the KWG.
+  if (ctx.prune_with_bounds) {
+    for (int idx = 1; idx < num_candidates; idx++) {
+      const AlphaSpanCandidate cand = candidates[idx];
+      int insert_idx = idx;
+      while (insert_idx > 0) {
+        const AlphaSpanCandidate prev = candidates[insert_idx - 1];
+        const bool better = cand.max_equity > prev.max_equity ||
+                            (cand.max_equity == prev.max_equity &&
+                             (cand.max_score > prev.max_score ||
+                              (cand.max_score == prev.max_score &&
+                               (cand.leftstrip < prev.leftstrip ||
+                                (cand.leftstrip == prev.leftstrip &&
+                                 cand.rightstrip > prev.rightstrip)))));
+        if (!better) {
+          break;
+        }
+        candidates[insert_idx] = prev;
+        insert_idx--;
+      }
+      candidates[insert_idx] = cand;
+    }
+  }
+
+  for (int cand_idx = 0; cand_idx < num_candidates; cand_idx++) {
+    if (gen->threshold_exceeded) {
+      break;
+    }
+    const AlphaSpanCandidate *cand = &candidates[cand_idx];
+    if (ctx.prune_with_bounds &&
+        !alpha_span_can_beat_reference(gen, cand->leftstrip, cand->rightstrip,
+                                       cand->num_empty, cand->max_equity,
+                                       cand->max_score)) {
+      continue;
+    }
+    alpha_gen_span(gen, &ctx, cand->leftstrip, cand->rightstrip);
   }
 }
 
@@ -1872,9 +3113,14 @@ shadow_record_impl(MoveGen *gen, bool wmp_active) {
     }
   }
 
-  if (gen->is_wordsmog && (gen->tiles_played == RACK_SIZE) &&
-      !kwg_accepts_alpha_with_blanks(gen->kwg, &gen->bingo_alpha_rack)) {
-    return;
+  if (gen->is_wordsmog && (gen->tiles_played == RACK_SIZE)) {
+    const bool has_bingo =
+        rack_get_total_letters(&gen->bingo_alpha_rack) == RACK_SIZE
+            ? gen->target_word_full_rack_existence[RACK_SIZE]
+            : kwg_accepts_alpha_with_blanks(gen->kwg, &gen->bingo_alpha_rack);
+    if (!has_bingo) {
+      return;
+    }
   }
   // The padding past RACK_SIZE stays zero. Accumulate the face value of
   // unplaced tiles while their scores are available for the score bound.
@@ -2872,18 +4118,6 @@ static void gen_add_pat_bounds_to_wmp_anchors(MoveGen *gen) {
   }
 }
 
-static inline bool gen_uses_unordered_moves(const MoveGen *gen) {
-  return gen->move_record_type == MOVE_RECORD_ALL_SMALL ||
-         gen->move_record_type == MOVE_RECORD_TILES_PLAYED;
-}
-
-// gen_load_position skips sorting for unordered moves, so the scores
-// may still be from the previous position.
-static inline const Equity *gen_sorted_rack_scores(const MoveGen *gen) {
-  assert(!gen_uses_unordered_moves(gen));
-  return gen->full_rack_descending_tile_scores;
-}
-
 void shadow_play_for_anchor(MoveGen *gen, int col) {
   // Shadow playing is designed to find the best plays first. When we find plays
   // for endgame using MOVE_RECORD_ALL_SMALL, we need to find all of the plays,
@@ -3812,6 +5046,11 @@ void gen_shadow(MoveGen *gen) {
   // gen->player_rack->number_of_letters tiles.
   leave_map_set_current_index(
       &gen->leave_map, (1 << rack_get_total_letters(&gen->player_rack)) - 1);
+  if (gen->is_wordsmog &&
+      rack_get_total_letters(&gen->player_rack) == RACK_SIZE) {
+    gen->target_word_full_rack_existence[RACK_SIZE] =
+        kwg_accepts_alpha_with_blanks(gen->kwg, &gen->player_rack);
+  }
   anchor_heap_reset(&gen->anchor_heap);
 
   for (int dir = 0; dir < 2; dir++) {
@@ -4075,6 +5314,8 @@ gen_record_lane_plays_unordered(MoveGen *gen, int row,
 
       if (gen->is_woadwage) {
         woadwage_gen_anchor(gen);
+      } else if (gen->is_wordsmog) {
+        alpha_gen_anchor(gen);
       } else if (record_small) {
         recursive_gen_small(gen, col, kwg_root_node_index, col, col,
                             gen->dir == BOARD_HORIZONTAL_DIRECTION, 0, 1, 0);
@@ -4302,9 +5543,6 @@ gen_record_scoring_plays_impl(MoveGen *gen, bool lazy) {
   gen->dir = -1;
 
   const uint32_t kwg_root_node_index = kwg_get_root_node_index(gen->kwg);
-  if (gen->is_wordsmog) {
-    rack_reset(&gen->full_player_rack);
-  }
   // Only a generation with anchor equity caps defers lanes, so that no
   // other one looks for them in its loop.
   const bool defers_lanes = gen->deferred_lanes != 0;
@@ -4358,6 +5596,8 @@ gen_record_scoring_plays_impl(MoveGen *gen, bool lazy) {
     gen->current_anchor_highest_possible_score = anchor.highest_possible_score;
     if (gen->is_woadwage) {
       woadwage_gen_anchor(gen);
+    } else if (gen->is_wordsmog) {
+      alpha_gen_anchor(gen);
     } else if (anchor_play != NULL) {
       // Without NDEBUG a held anchor is searched again, and must be found as
       // it is held.
@@ -4368,9 +5608,6 @@ gen_record_scoring_plays_impl(MoveGen *gen, bool lazy) {
       recursive_gen_small(gen, anchor.col, kwg_root_node_index, anchor.col,
                           anchor.col, gen->dir == BOARD_HORIZONTAL_DIRECTION, 0,
                           1, 0);
-    } else if (gen->is_wordsmog) {
-      recursive_gen_alpha(gen, anchor.col, anchor.col, anchor.col,
-                          gen->dir == BOARD_HORIZONTAL_DIRECTION, 0, 1, 0);
     } else if (wmp_move_gen_is_active(&gen->wmp_move_gen)) {
       wordmap_gen(gen, &anchor, lazy);
     } else {
@@ -4488,6 +5725,8 @@ static void gen_record_lane_plays_reaching(MoveGen *gen, int row,
       gen->current_anchor_highest_possible_score = EQUITY_MAX_VALUE;
       if (gen->is_woadwage) {
         woadwage_gen_anchor(gen);
+      } else if (gen->is_wordsmog) {
+        alpha_gen_anchor(gen);
       } else {
         recursive_gen_small(gen, col, kwg_root_node_index, col, col,
                             gen->dir == BOARD_HORIZONTAL_DIRECTION, 0, 1, 0);

@@ -1,23 +1,30 @@
 #include "move_gen_test.h"
 
 #include "../src/def/board_defs.h"
+#include "../src/def/cross_set_defs.h"
 #include "../src/def/equity_defs.h"
 #include "../src/def/game_defs.h"
 #include "../src/def/game_history_defs.h"
 #include "../src/def/letter_distribution_defs.h"
 #include "../src/def/move_defs.h"
+#include "../src/def/players_data_defs.h"
+#include "../src/def/rack_defs.h"
 #include "../src/ent/bag.h"
 #include "../src/ent/best_move_carry.h"
 #include "../src/ent/bit_rack.h"
 #include "../src/ent/board.h"
+#include "../src/ent/bonus_square.h"
 #include "../src/ent/equity.h"
 #include "../src/ent/game.h"
 #include "../src/ent/klv.h"
+#include "../src/ent/kwg.h"
+#include "../src/ent/kwg_alpha.h"
 #include "../src/ent/letter_distribution.h"
 #include "../src/ent/move.h"
 #include "../src/ent/player.h"
 #include "../src/ent/players_data.h"
 #include "../src/ent/rack.h"
+#include "../src/ent/static_eval.h"
 #include "../src/ent/validated_move.h"
 #include "../src/ent/wmp.h"
 #include "../src/impl/config.h"
@@ -1025,6 +1032,857 @@ void wordsmog_test(void) {
   config_destroy(config);
 }
 
+enum {
+  WORDSMOG_PARITY_MAX_MOVES = 200000,
+  WORDSMOG_PARITY_WITHIN_X_MARGIN = 5000,
+};
+
+typedef struct WordsmogBruteForceCtx {
+  const Game *game;
+  const LetterDistribution *ld;
+  const KWG *kwg;
+  const KLV *klv;
+  const Rack *opp_rack;
+  const Square *lane;
+  move_sort_t sort_type;
+  int dir;
+  int row;
+  int leftstrip;
+  int rightstrip;
+  int num_empty;
+  int empty_cols[RACK_SIZE];
+  int board_tiles_played;
+  int tiles_in_bag;
+  Equity bingo_bonus;
+  Equity tile_scores[MACHINE_LETTER_MAX_VALUE];
+  Equity opening_word_penalties[BOARD_DIM * 2];
+  Equity opening_letter_penalties[BOARD_DIM * 2];
+  Rack rem_rack;
+  Rack word_rack;
+  MachineLetter strip[BOARD_DIM];
+  MoveList *out_moves;
+} WordsmogBruteForceCtx;
+
+static void wordsmog_bf_record_span_move(const WordsmogBruteForceCtx *ctx) {
+  Equity main_word_score = 0;
+  int word_multiplier = 1;
+  Equity cross_scores = 0;
+  for (int col = ctx->leftstrip; col <= ctx->rightstrip; col++) {
+    const Square *sq = &ctx->lane[col];
+    const MachineLetter strip_ml = ctx->strip[col];
+    if (strip_ml == PLAYED_THROUGH_MARKER) {
+      main_word_score += ctx->tile_scores[square_get_letter(sq)];
+    } else {
+      const BonusSquare bonus = square_get_bonus_square(sq);
+      const int letter_mult = bonus_square_get_letter_multiplier(bonus);
+      const int this_word_mult = bonus_square_get_word_multiplier(bonus);
+      const Equity lsm = ctx->tile_scores[strip_ml] * letter_mult;
+      main_word_score += lsm;
+      word_multiplier *= this_word_mult;
+      if (square_get_is_cross_word(sq)) {
+        cross_scores += (lsm + square_get_cross_score(sq)) * this_word_mult;
+      }
+    }
+  }
+  const Equity bingo = ctx->num_empty == RACK_SIZE ? ctx->bingo_bonus : 0;
+  const Equity score =
+      (main_word_score * word_multiplier) + cross_scores + bingo;
+
+  Move *move = move_list_get_spare_move(ctx->out_moves);
+  move_set_all_except_equity(move, ctx->strip, ctx->leftstrip, ctx->rightstrip,
+                             score, ctx->row, ctx->leftstrip, ctx->num_empty,
+                             ctx->dir, GAME_EVENT_TILE_PLACEMENT_MOVE);
+  if (board_is_dir_vertical(ctx->dir)) {
+    move_set_row_start(move, ctx->leftstrip);
+    move_set_col_start(move, ctx->row);
+  }
+  Equity equity = score;
+  if (ctx->sort_type == MOVE_SORT_EQUITY) {
+    equity = static_eval_get_move_equity(
+        ctx->ld, ctx->klv, move, &ctx->rem_rack, ctx->opp_rack,
+        ctx->opening_word_penalties, ctx->opening_letter_penalties, 0, NULL,
+        ctx->board_tiles_played, ctx->tiles_in_bag, 0);
+  }
+  assert(move_list_get_count(ctx->out_moves) <
+         move_list_get_capacity(ctx->out_moves));
+  move_list_insert_spare_move(ctx->out_moves, equity);
+}
+
+static void wordsmog_bf_place_slots(WordsmogBruteForceCtx *ctx, int slot_idx) {
+  if (slot_idx == ctx->num_empty) {
+    if (kwg_accepts_alpha(ctx->kwg, &ctx->word_rack)) {
+      wordsmog_bf_record_span_move(ctx);
+    }
+    return;
+  }
+  const int col = ctx->empty_cols[slot_idx];
+  uint64_t cs = square_get_cross_set(&ctx->lane[col]);
+  if (cs == 1) {
+    cs = 0;
+  }
+  const int ld_size = ld_get_size(ctx->ld);
+  for (int ml_int = 1; ml_int < ld_size; ml_int++) {
+    const MachineLetter ml = (MachineLetter)ml_int;
+    if (!board_is_letter_allowed_in_cross_set(cs, ml)) {
+      continue;
+    }
+    if (rack_get_letter(&ctx->rem_rack, ml) > 0) {
+      rack_take_letter(&ctx->rem_rack, ml);
+      rack_add_letter(&ctx->word_rack, ml);
+      ctx->strip[col] = ml;
+      wordsmog_bf_place_slots(ctx, slot_idx + 1);
+      rack_take_letter(&ctx->word_rack, ml);
+      rack_add_letter(&ctx->rem_rack, ml);
+    }
+    if (rack_get_letter(&ctx->rem_rack, BLANK_MACHINE_LETTER) > 0) {
+      rack_take_letter(&ctx->rem_rack, BLANK_MACHINE_LETTER);
+      rack_add_letter(&ctx->word_rack, ml);
+      ctx->strip[col] = get_blanked_machine_letter(ml);
+      wordsmog_bf_place_slots(ctx, slot_idx + 1);
+      rack_take_letter(&ctx->word_rack, ml);
+      rack_add_letter(&ctx->rem_rack, BLANK_MACHINE_LETTER);
+    }
+  }
+}
+
+static void wordsmog_bf_enum_exchanges(WordsmogBruteForceCtx *ctx, Rack *leave,
+                                       int ml_int) {
+  const int ld_size = ld_get_size(ctx->ld);
+  while (ml_int < ld_size &&
+         rack_get_letter(&ctx->rem_rack, (MachineLetter)ml_int) == 0) {
+    ml_int++;
+  }
+  if (ml_int == ld_size) {
+    const int num_exchanged = rack_get_total_letters(&ctx->rem_rack);
+    if (num_exchanged > 0) {
+      MachineLetter exch_strip[MOVE_MAX_TILES];
+      int pos = 0;
+      for (int letter = 0; letter < ld_size; letter++) {
+        const int count =
+            rack_get_letter(&ctx->rem_rack, (MachineLetter)letter);
+        for (int copy_idx = 0; copy_idx < count; copy_idx++) {
+          exch_strip[pos++] = (MachineLetter)letter;
+        }
+      }
+      Move *move = move_list_get_spare_move(ctx->out_moves);
+      set_play_for_record(move, GAME_EVENT_EXCHANGE, 0, num_exchanged, 0, 0, 0,
+                          num_exchanged, BOARD_HORIZONTAL_DIRECTION,
+                          exch_strip);
+      Equity equity = 0;
+      if (ctx->sort_type == MOVE_SORT_EQUITY) {
+        equity = static_eval_get_move_equity(
+            ctx->ld, ctx->klv, move, leave, ctx->opp_rack,
+            ctx->opening_word_penalties, ctx->opening_letter_penalties, 0, NULL,
+            ctx->board_tiles_played, ctx->tiles_in_bag, 0);
+      }
+      assert(move_list_get_count(ctx->out_moves) <
+             move_list_get_capacity(ctx->out_moves));
+      move_list_insert_spare_move(ctx->out_moves, equity);
+    }
+    return;
+  }
+  const MachineLetter ml = (MachineLetter)ml_int;
+  wordsmog_bf_enum_exchanges(ctx, leave, ml_int + 1);
+  const int count = rack_get_letter(&ctx->rem_rack, ml);
+  for (int copy_idx = 0; copy_idx < count; copy_idx++) {
+    rack_take_letter(&ctx->rem_rack, ml);
+    rack_add_letter(leave, ml);
+    wordsmog_bf_enum_exchanges(ctx, leave, ml_int + 1);
+  }
+  rack_take_letters(leave, ml, count);
+  rack_add_letters(&ctx->rem_rack, ml, count);
+}
+
+// Completely independent brute-force WordSmog move generator (enumerates all
+// board spans directly without anchors, shadows, or alpha-KWG prefix pruning).
+static void wordsmog_brute_force_generate(const Game *game,
+                                          move_sort_t sort_type,
+                                          MoveList *out_moves) {
+  const Board *board = game_get_board(game);
+  const LetterDistribution *ld = game_get_ld(game);
+  const int player_idx = game_get_player_on_turn_index(game);
+  const Player *player = game_get_player(game, player_idx);
+  const Player *opponent = game_get_player(game, 1 - player_idx);
+  const int cross_index = board_get_cross_set_index(
+      game_get_data_is_shared(game, PLAYERS_DATA_TYPE_KWG), player_idx);
+  const Square *board_lanes = board_get_readonly_lanes(board, cross_index);
+
+  WordsmogBruteForceCtx ctx;
+  ctx.game = game;
+  ctx.ld = ld;
+  ctx.kwg = player_get_kwg(player);
+  ctx.klv = player_get_klv(player);
+  ctx.opp_rack = player_get_rack(opponent);
+  ctx.sort_type = sort_type;
+  ctx.board_tiles_played = board_get_tiles_played(board);
+  ctx.tiles_in_bag = bag_get_letters(game_get_bag(game));
+  ctx.bingo_bonus = game_get_bingo_bonus(game);
+  ctx.out_moves = out_moves;
+  memset(ctx.tile_scores, 0, sizeof(ctx.tile_scores));
+  for (int ml = 0; ml < ld_get_size(ld); ml++) {
+    ctx.tile_scores[ml] = ld_get_score(ld, (MachineLetter)ml);
+    ctx.tile_scores[get_blanked_machine_letter((MachineLetter)ml)] =
+        ld_get_score(ld, BLANK_MACHINE_LETTER);
+  }
+  board_copy_opening_penalties(board, ctx.opening_word_penalties,
+                               ctx.opening_letter_penalties);
+
+  const Rack *player_rack = player_get_rack(player);
+  const int rack_tiles = rack_get_total_letters(player_rack);
+  rack_copy(&ctx.rem_rack, player_rack);
+  rack_set_dist_size_and_reset(&ctx.word_rack, ld_get_size(ld));
+  move_list_reset(out_moves);
+  move_list_set_rack(out_moves, player_rack);
+
+  const int start_row = board_get_start_coord(board, 0);
+  const int start_col = board_get_start_coord(board, 1);
+
+  for (int dir = 0; dir < 2; dir++) {
+    if (ctx.board_tiles_played == 0 && dir == BOARD_VERTICAL_DIRECTION &&
+        board_is_vertical_opening_transposable(board)) {
+      continue;
+    }
+    ctx.dir = dir;
+    for (int row = 0; row < BOARD_DIM; row++) {
+      ctx.row = row;
+      ctx.lane = board_get_row_cache(board_lanes, row, dir);
+      for (int leftstrip = 0; leftstrip < BOARD_DIM; leftstrip++) {
+        if (leftstrip > 0 && square_get_letter(&ctx.lane[leftstrip - 1]) !=
+                                 ALPHABET_EMPTY_SQUARE_MARKER) {
+          continue;
+        }
+        for (int rightstrip = leftstrip; rightstrip < BOARD_DIM; rightstrip++) {
+          if (rightstrip < BOARD_DIM - 1 &&
+              square_get_letter(&ctx.lane[rightstrip + 1]) !=
+                  ALPHABET_EMPTY_SQUARE_MARKER) {
+            continue;
+          }
+          int num_empty = 0;
+          bool blocked = false;
+          bool connected = false;
+          rack_reset(&ctx.word_rack);
+          for (int col = leftstrip; col <= rightstrip; col++) {
+            const Square *sq = &ctx.lane[col];
+            const MachineLetter board_ml = square_get_letter(sq);
+            if (board_ml != ALPHABET_EMPTY_SQUARE_MARKER) {
+              ctx.strip[col] = PLAYED_THROUGH_MARKER;
+              rack_add_letter(&ctx.word_rack,
+                              get_unblanked_machine_letter(board_ml));
+              connected = true;
+            } else {
+              if (square_get_is_brick(sq) || num_empty == rack_tiles) {
+                blocked = true;
+                break;
+              }
+              if (square_get_is_cross_word(sq)) {
+                connected = true;
+              }
+              ctx.empty_cols[num_empty++] = col;
+            }
+          }
+          if (blocked || num_empty == 0) {
+            continue;
+          }
+          if (ctx.board_tiles_played == 0) {
+            const int target_lane =
+                dir == BOARD_HORIZONTAL_DIRECTION ? start_row : start_col;
+            const int target_col =
+                dir == BOARD_HORIZONTAL_DIRECTION ? start_col : start_row;
+            if (row != target_lane || target_col < leftstrip ||
+                target_col > rightstrip) {
+              continue;
+            }
+          } else if (!connected) {
+            continue;
+          }
+          if (num_empty == 1 && dir == BOARD_VERTICAL_DIRECTION &&
+              square_get_cross_set(&ctx.lane[ctx.empty_cols[0]]) !=
+                  TRIVIAL_CROSS_SET) {
+            continue;
+          }
+          ctx.leftstrip = leftstrip;
+          ctx.rightstrip = rightstrip;
+          ctx.num_empty = num_empty;
+          wordsmog_bf_place_slots(&ctx, 0);
+        }
+      }
+    }
+  }
+
+  if (ctx.tiles_in_bag + rack_get_total_letters(ctx.opp_rack) >=
+      (RACK_SIZE * 2)) {
+    Rack leave;
+    rack_set_dist_size_and_reset(&leave, ld_get_size(ld));
+    rack_copy(&ctx.rem_rack, player_rack);
+    wordsmog_bf_enum_exchanges(&ctx, &leave, 0);
+  }
+
+  move_list_set_spare_move_as_pass(out_moves);
+  move_list_insert_spare_move(out_moves, EQUITY_PASS_VALUE);
+}
+
+static int compare_small_moves_for_test(const void *lhs_ptr,
+                                        const void *rhs_ptr) {
+  const SmallMove *lhs = (const SmallMove *)lhs_ptr;
+  const SmallMove *rhs = (const SmallMove *)rhs_ptr;
+  if (lhs->tiny_move != rhs->tiny_move) {
+    return lhs->tiny_move < rhs->tiny_move ? -1 : 1;
+  }
+  if (lhs->metadata.score != rhs->metadata.score) {
+    return lhs->metadata.score < rhs->metadata.score ? -1 : 1;
+  }
+  if (lhs->metadata.play_length != rhs->metadata.play_length) {
+    return lhs->metadata.play_length < rhs->metadata.play_length ? -1 : 1;
+  }
+  if (lhs->metadata.tiles_played != rhs->metadata.tiles_played) {
+    return lhs->metadata.tiles_played < rhs->metadata.tiles_played ? -1 : 1;
+  }
+  return 0;
+}
+
+static void move_to_small_move_for_test(const Move *move, SmallMove *out) {
+  if (move_get_type(move) == GAME_EVENT_PASS) {
+    small_move_set_as_pass(out);
+    return;
+  }
+  const bool vertical = board_is_dir_vertical(move_get_dir(move));
+  const int lane_row =
+      vertical ? move_get_col_start(move) : move_get_row_start(move);
+  const int lane_col =
+      vertical ? move_get_row_start(move) : move_get_col_start(move);
+  small_move_set_all(out, move->tiles, 0, move_get_tiles_length(move) - 1,
+                     move_get_score(move), lane_row, lane_col,
+                     move_get_tiles_played(move), vertical,
+                     move_get_type(move));
+}
+
+static void assert_wordsmog_position_parity(const Game *game,
+                                            move_sort_t sort_type,
+                                            bool run_brute_force,
+                                            bool test_small_modes) {
+  MoveList *all_list = move_list_create(WORDSMOG_PARITY_MAX_MOVES);
+  const MoveGenArgs all_args = {
+      .game = game,
+      .move_record_type = MOVE_RECORD_ALL,
+      .move_sort_type = sort_type,
+      .move_list = all_list,
+      .eq_margin_movegen = 0,
+      .target_equity = EQUITY_MAX_VALUE,
+  };
+  generate_moves(&all_args);
+  assert(move_list_get_count(all_list) < WORDSMOG_PARITY_MAX_MOVES);
+  move_list_sort_moves(all_list);
+  const int all_count = move_list_get_count(all_list);
+  assert(all_count >= 1);
+
+  if (run_brute_force) {
+    MoveList *bf_list = move_list_create(WORDSMOG_PARITY_MAX_MOVES);
+    wordsmog_brute_force_generate(game, sort_type, bf_list);
+    move_list_sort_moves(bf_list);
+    assert(move_list_get_count(bf_list) == all_count);
+    for (int move_idx = 0; move_idx < all_count; move_idx++) {
+      const Move *actual = move_list_get_move(all_list, move_idx);
+      const Move *expected = move_list_get_move(bf_list, move_idx);
+      assert(compare_moves(actual, expected, true) == -1);
+    }
+    move_list_destroy(bf_list);
+  }
+
+  // Bounded MOVE_RECORD_ALL (exercises full-heap reference pruning).
+  const int bounded_caps[] = {1, 5, 25};
+  for (int cap_idx = 0; cap_idx < 3; cap_idx++) {
+    const int cap = bounded_caps[cap_idx];
+    MoveList *bounded_list = move_list_create(cap);
+    const MoveGenArgs bounded_args = {
+        .game = game,
+        .move_record_type = MOVE_RECORD_ALL,
+        .move_sort_type = sort_type,
+        .move_list = bounded_list,
+        .eq_margin_movegen = 0,
+        .target_equity = EQUITY_MAX_VALUE,
+    };
+    generate_moves(&bounded_args);
+    move_list_sort_moves(bounded_list);
+    const int expected_count = all_count < cap ? all_count : cap;
+    assert(move_list_get_count(bounded_list) == expected_count);
+    for (int move_idx = 0; move_idx < expected_count; move_idx++) {
+      assert(compare_moves(move_list_get_move(bounded_list, move_idx),
+                           move_list_get_move(all_list, move_idx), true) == -1);
+    }
+    move_list_destroy(bounded_list);
+  }
+
+  // MOVE_RECORD_BEST (exercises bitmask DP + tie-breaking, or PAT fallback).
+  MoveList *best_list = move_list_create(1);
+  const MoveGenArgs best_args = {
+      .game = game,
+      .move_record_type = MOVE_RECORD_BEST,
+      .move_sort_type = sort_type,
+      .move_list = best_list,
+      .eq_margin_movegen = 0,
+      .target_equity = EQUITY_MAX_VALUE,
+  };
+  generate_moves(&best_args);
+  assert(move_list_get_count(best_list) == 1);
+  assert(compare_moves(move_list_get_move(best_list, 0),
+                       move_list_get_move(all_list, 0), true) == -1);
+
+  // stop_on_threshold check on MOVE_RECORD_BEST.
+  const Equity top_equity = move_get_equity(move_list_get_move(all_list, 0));
+  if (top_equity > EQUITY_PASS_VALUE) {
+    const MoveGenArgs below_args = {
+        .game = game,
+        .move_record_type = MOVE_RECORD_BEST,
+        .move_sort_type = sort_type,
+        .move_list = best_list,
+        .eq_margin_movegen = 0,
+        .target_equity = top_equity - 1,
+    };
+    generate_moves(&below_args);
+    assert(move_list_get_count(best_list) == 1);
+    assert(move_get_equity(move_list_get_move(best_list, 0)) > top_equity - 1);
+
+    const MoveGenArgs exact_args = {
+        .game = game,
+        .move_record_type = MOVE_RECORD_BEST,
+        .move_sort_type = sort_type,
+        .move_list = best_list,
+        .eq_margin_movegen = 0,
+        .target_equity = top_equity,
+    };
+    generate_moves(&exact_args);
+    assert(move_list_get_count(best_list) == 1);
+    assert(compare_moves(move_list_get_move(best_list, 0),
+                         move_list_get_move(all_list, 0), true) == -1);
+  }
+  move_list_destroy(best_list);
+
+  // MOVE_RECORD_WITHIN_X_EQUITY_OF_BEST.
+  MoveList *within_list = move_list_create(WORDSMOG_PARITY_MAX_MOVES);
+  const MoveGenArgs within_args = {
+      .game = game,
+      .move_record_type = MOVE_RECORD_WITHIN_X_EQUITY_OF_BEST,
+      .move_sort_type = sort_type,
+      .move_list = within_list,
+      .eq_margin_movegen = WORDSMOG_PARITY_WITHIN_X_MARGIN,
+      .target_equity = EQUITY_MAX_VALUE,
+  };
+  generate_moves(&within_args);
+  move_list_sort_moves(within_list);
+  int expected_within_count = 0;
+  if (top_equity <= EQUITY_PASS_VALUE) {
+    expected_within_count = 1;
+  } else {
+    const Equity cutoff = top_equity - WORDSMOG_PARITY_WITHIN_X_MARGIN;
+    for (int move_idx = 0; move_idx < all_count; move_idx++) {
+      const Move *move = move_list_get_move(all_list, move_idx);
+      if (move_get_type(move) == GAME_EVENT_PASS) {
+        continue;
+      }
+      if (move_get_equity(move) >= cutoff) {
+        expected_within_count++;
+      }
+    }
+  }
+  assert(move_list_get_count(within_list) == expected_within_count);
+  for (int move_idx = 0; move_idx < expected_within_count; move_idx++) {
+    assert(compare_moves(move_list_get_move(within_list, move_idx),
+                         move_list_get_move(all_list, move_idx), true) == -1);
+  }
+  move_list_destroy(within_list);
+
+  if (test_small_modes) {
+    // MOVE_RECORD_ALL_SMALL.
+    MoveList *all_small_list = move_list_create_small(1024);
+    const MoveGenArgs all_small_args = {
+        .game = game,
+        .move_record_type = MOVE_RECORD_ALL_SMALL,
+        .move_sort_type = MOVE_SORT_SCORE,
+        .move_list = all_small_list,
+        .eq_margin_movegen = 0,
+        .target_equity = EQUITY_MAX_VALUE,
+    };
+    generate_moves(&all_small_args);
+    const int actual_small_count = move_list_get_count(all_small_list);
+
+    int expected_small_count = 0;
+    for (int move_idx = 0; move_idx < all_count; move_idx++) {
+      if (move_get_type(move_list_get_move(all_list, move_idx)) !=
+          GAME_EVENT_EXCHANGE) {
+        expected_small_count++;
+      }
+    }
+    assert(actual_small_count == expected_small_count);
+
+    SmallMove *actual_sm =
+        malloc_or_die((size_t)actual_small_count * sizeof(SmallMove));
+    SmallMove *expected_sm =
+        malloc_or_die((size_t)expected_small_count * sizeof(SmallMove));
+    for (int idx = 0; idx < actual_small_count; idx++) {
+      actual_sm[idx] = *all_small_list->small_moves[idx];
+    }
+    int write_idx = 0;
+    uint64_t expected_tiles_bv = 0;
+    for (int move_idx = 0; move_idx < all_count; move_idx++) {
+      const Move *move = move_list_get_move(all_list, move_idx);
+      if (move_get_type(move) == GAME_EVENT_EXCHANGE) {
+        continue;
+      }
+      move_to_small_move_for_test(move, &expected_sm[write_idx++]);
+      if (move_get_type(move) == GAME_EVENT_TILE_PLACEMENT_MOVE) {
+        for (int tile_idx = 0; tile_idx < move_get_tiles_length(move);
+             tile_idx++) {
+          const MachineLetter ml = move_get_tile(move, tile_idx);
+          if (ml == PLAYED_THROUGH_MARKER) {
+            continue;
+          }
+          const uint8_t bit = get_is_blanked(ml) ? 0 : ml;
+          expected_tiles_bv |= (uint64_t)1 << bit;
+        }
+      }
+    }
+    qsort(actual_sm, (size_t)actual_small_count, sizeof(SmallMove),
+          compare_small_moves_for_test);
+    qsort(expected_sm, (size_t)expected_small_count, sizeof(SmallMove),
+          compare_small_moves_for_test);
+    for (int idx = 0; idx < actual_small_count; idx++) {
+      assert(compare_small_moves_for_test(&actual_sm[idx], &expected_sm[idx]) ==
+             0);
+    }
+    free(actual_sm);
+    free(expected_sm);
+    small_move_list_destroy(all_small_list);
+
+    // MOVE_RECORD_BEST_SMALL (canonical ties, with and without out bonus) and
+    // MOVE_RECORD_BEST_SMALL_FACE.
+    const Player *player =
+        game_get_player(game, game_get_player_on_turn_index(game));
+    const int rack_tiles = rack_get_total_letters(player_get_rack(player));
+    const LetterDistribution *ld = game_get_ld(game);
+    const Equity out_bonuses[] = {0, int_to_equity(14)};
+    for (int mode_idx = 0; mode_idx < 2; mode_idx++) {
+      const move_record_t rec_type =
+          mode_idx == 0 ? MOVE_RECORD_BEST_SMALL : MOVE_RECORD_BEST_SMALL_FACE;
+      const int face_weight = mode_idx == 0 ? 0 : 2;
+      for (int bonus_idx = 0; bonus_idx < 2; bonus_idx++) {
+        const Equity out_bonus = out_bonuses[bonus_idx];
+        MoveList *best_small_list = move_list_create_small(1);
+        const MoveGenArgs best_small_args = {
+            .game = game,
+            .move_record_type = rec_type,
+            .move_sort_type = MOVE_SORT_SCORE,
+            .move_list = best_small_list,
+            .eq_margin_movegen = 0,
+            .target_equity = EQUITY_MAX_VALUE,
+            .best_small_out_bonus = out_bonus,
+            .best_small_face_weight = face_weight,
+            .best_small_canonical_ties = true,
+        };
+        generate_moves(&best_small_args);
+        assert(move_list_get_count(best_small_list) == 1);
+
+        SmallMove expected_best;
+        small_move_set_as_pass(&expected_best);
+        Equity expected_best_val = EQUITY_PASS_VALUE;
+        for (int move_idx = 0; move_idx < all_count; move_idx++) {
+          const Move *move = move_list_get_move(all_list, move_idx);
+          if (move_get_type(move) != GAME_EVENT_TILE_PLACEMENT_MOVE) {
+            continue;
+          }
+          SmallMove cand_sm;
+          move_to_small_move_for_test(move, &cand_sm);
+          Equity rank_val = move_get_score(move);
+          if (face_weight > 0) {
+            Equity face_sum = 0;
+            for (int tile_idx = 0; tile_idx < move_get_tiles_length(move);
+                 tile_idx++) {
+              const MachineLetter ml = move_get_tile(move, tile_idx);
+              if (ml != PLAYED_THROUGH_MARKER && !get_is_blanked(ml)) {
+                face_sum += ld_get_score(ld, ml);
+              }
+            }
+            rank_val += face_weight * face_sum;
+          }
+          if (move_get_tiles_played(move) == rack_tiles) {
+            rank_val += out_bonus;
+          }
+          if (rank_val > expected_best_val ||
+              (rank_val == expected_best_val &&
+               cand_sm.tiny_move > expected_best.tiny_move)) {
+            expected_best_val = rank_val;
+            expected_best = cand_sm;
+          }
+        }
+        const SmallMove *actual_best = best_small_list->small_moves[0];
+        assert(compare_small_moves_for_test(actual_best, &expected_best) == 0);
+        small_move_list_destroy(best_small_list);
+      }
+    }
+
+    // MOVE_RECORD_TILES_PLAYED.
+    MoveList *tp_list = move_list_create_small(1);
+    uint64_t actual_tiles_bv = 0;
+    const MoveGenArgs tp_args = {
+        .game = game,
+        .move_record_type = MOVE_RECORD_TILES_PLAYED,
+        .move_sort_type = MOVE_SORT_SCORE,
+        .move_list = tp_list,
+        .eq_margin_movegen = 0,
+        .target_equity = EQUITY_MAX_VALUE,
+        .tiles_played_bv = &actual_tiles_bv,
+        .initial_tiles_bv = 0,
+    };
+    generate_moves(&tp_args);
+    assert(actual_tiles_bv == expected_tiles_bv);
+
+    // generate_small_moves_in_lanes and generate_tiles_played_in_lanes parity.
+    const uint64_t all_lanes_mask = (UINT64_C(1) << (2 * BOARD_DIM)) - 1;
+    uint32_t lane_hits[2 * BOARD_DIM];
+    int lane_end[2 * BOARD_DIM];
+    uint32_t lane_anchors[2 * BOARD_DIM];
+    uint32_t lane_generated[2 * BOARD_DIM];
+    const uint32_t all_cols_mask = ((uint32_t)1 << BOARD_DIM) - 1;
+    for (int lane_idx = 0; lane_idx < 2 * BOARD_DIM; lane_idx++) {
+      lane_hits[lane_idx] = all_cols_mask;
+    }
+    MoveList *lane_sm_list = move_list_create_small(1024);
+    const MoveGenArgs lane_sm_args = {
+        .game = game,
+        .move_record_type = MOVE_RECORD_ALL_SMALL,
+        .move_sort_type = MOVE_SORT_SCORE,
+        .move_list = lane_sm_list,
+        .eq_margin_movegen = 0,
+        .target_equity = EQUITY_MAX_VALUE,
+    };
+    generate_small_moves_in_lanes(&lane_sm_args, all_lanes_mask, lane_hits,
+                                  lane_end, lane_anchors, lane_generated);
+    // generate_small_moves_in_lanes omits pass, so count == expected_small - 1.
+    assert(move_list_get_count(lane_sm_list) == expected_small_count - 1);
+    small_move_list_destroy(lane_sm_list);
+
+    uint64_t lane_tiles_bv = 0;
+    const MoveGenArgs lane_tp_args = {
+        .game = game,
+        .move_record_type = MOVE_RECORD_TILES_PLAYED,
+        .move_sort_type = MOVE_SORT_SCORE,
+        .move_list = tp_list,
+        .eq_margin_movegen = 0,
+        .target_equity = EQUITY_MAX_VALUE,
+        .tiles_played_bv = &lane_tiles_bv,
+        .initial_tiles_bv = 0,
+    };
+    generate_tiles_played_in_lanes(&lane_tp_args, all_lanes_mask, lane_hits);
+    assert(lane_tiles_bv == expected_tiles_bv);
+    small_move_list_destroy(tp_list);
+  }
+
+  move_list_destroy(all_list);
+}
+
+static void assert_wordsmog_large_rack_parity(const Game *game) {
+  MoveList *bounded_eq = move_list_create(20);
+  const MoveGenArgs bounded_eq_args = {
+      .game = game,
+      .move_record_type = MOVE_RECORD_ALL,
+      .move_sort_type = MOVE_SORT_EQUITY,
+      .move_list = bounded_eq,
+      .eq_margin_movegen = 0,
+      .target_equity = EQUITY_MAX_VALUE,
+  };
+  generate_moves(&bounded_eq_args);
+  move_list_sort_moves(bounded_eq);
+  assert(move_list_get_count(bounded_eq) >= 1);
+
+  MoveList *best_eq = move_list_create(1);
+  const MoveGenArgs best_eq_args = {
+      .game = game,
+      .move_record_type = MOVE_RECORD_BEST,
+      .move_sort_type = MOVE_SORT_EQUITY,
+      .move_list = best_eq,
+      .eq_margin_movegen = 0,
+      .target_equity = EQUITY_MAX_VALUE,
+  };
+  generate_moves(&best_eq_args);
+  assert(move_list_get_count(best_eq) == 1);
+  assert(compare_moves(move_list_get_move(best_eq, 0),
+                       move_list_get_move(bounded_eq, 0), true) == -1);
+
+  const Equity top_eq = move_get_equity(move_list_get_move(best_eq, 0));
+  if (top_eq > EQUITY_PASS_VALUE) {
+    const MoveGenArgs thresh_args = {
+        .game = game,
+        .move_record_type = MOVE_RECORD_BEST,
+        .move_sort_type = MOVE_SORT_EQUITY,
+        .move_list = best_eq,
+        .eq_margin_movegen = 0,
+        .target_equity = top_eq - 1,
+    };
+    generate_moves(&thresh_args);
+    assert(move_get_equity(move_list_get_move(best_eq, 0)) > top_eq - 1);
+  }
+  move_list_destroy(best_eq);
+  move_list_destroy(bounded_eq);
+
+  MoveList *bounded_sc = move_list_create(20);
+  const MoveGenArgs bounded_sc_args = {
+      .game = game,
+      .move_record_type = MOVE_RECORD_ALL,
+      .move_sort_type = MOVE_SORT_SCORE,
+      .move_list = bounded_sc,
+      .eq_margin_movegen = 0,
+      .target_equity = EQUITY_MAX_VALUE,
+  };
+  generate_moves(&bounded_sc_args);
+  move_list_sort_moves(bounded_sc);
+  assert(move_list_get_count(bounded_sc) >= 1);
+
+  MoveList *best_sc = move_list_create(1);
+  const MoveGenArgs best_sc_args = {
+      .game = game,
+      .move_record_type = MOVE_RECORD_BEST,
+      .move_sort_type = MOVE_SORT_SCORE,
+      .move_list = best_sc,
+      .eq_margin_movegen = 0,
+      .target_equity = EQUITY_MAX_VALUE,
+  };
+  generate_moves(&best_sc_args);
+  assert(move_list_get_count(best_sc) == 1);
+  assert(compare_moves(move_list_get_move(best_sc, 0),
+                       move_list_get_move(bounded_sc, 0), true) == -1);
+
+  MoveList *best_small = move_list_create_small(1);
+  const MoveGenArgs best_small_args = {
+      .game = game,
+      .move_record_type = MOVE_RECORD_BEST_SMALL,
+      .move_sort_type = MOVE_SORT_SCORE,
+      .move_list = best_small,
+      .eq_margin_movegen = 0,
+      .target_equity = EQUITY_MAX_VALUE,
+      .best_small_canonical_ties = true,
+  };
+  generate_moves(&best_small_args);
+  assert(move_list_get_count(best_small) == 1);
+  const Move *top_sc_move = move_list_get_move(best_sc, 0);
+  if (move_get_type(top_sc_move) == GAME_EVENT_TILE_PLACEMENT_MOVE) {
+    assert(best_small->small_moves[0]->metadata.score ==
+           (uint16_t)equity_to_int(move_get_score(top_sc_move)));
+  } else {
+    assert(best_small->small_moves[0]->tiny_move == 0);
+  }
+  small_move_list_destroy(best_small);
+  move_list_destroy(best_sc);
+  move_list_destroy(bounded_sc);
+}
+
+static void wordsmog_parity_test(void) {
+  Config *config = config_create_or_die(
+      "set -lex CSW21_alpha -wmp false -var wordsmog -s1 equity -s2 equity "
+      "-r1 best -r2 best -numplays 1");
+  Game *game = config_game_create(config);
+  const LetterDistribution *ld = game_get_ld(game);
+  Rack *player0_rack = player_get_rack(game_get_player(game, 0));
+
+  // 1. Brute-force parity on opening board (0-, 1-, and 2-blank racks,
+  // repeated letters, both MOVE_SORT_EQUITY and MOVE_SORT_SCORE).
+  const char *opening_bf_racks[] = {"AEIR", "AABC", "ZZZ", "AEI?", "EEI?",
+                                    "ZQ?",  "AE??", "A??", "??"};
+  const int num_opening_bf_racks =
+      (int)(sizeof(opening_bf_racks) / sizeof(opening_bf_racks[0]));
+  for (int rack_idx = 0; rack_idx < num_opening_bf_racks; rack_idx++) {
+    load_cgp_or_die(game, EMPTY_CGP);
+    rack_set_to_string(ld, player0_rack, opening_bf_racks[rack_idx]);
+    assert_wordsmog_position_parity(game, MOVE_SORT_EQUITY, true, true);
+    assert_wordsmog_position_parity(game, MOVE_SORT_SCORE, true, false);
+  }
+
+  // 2. Brute-force parity on midgame boards with playthroughs, cross-words,
+  // multi-block playthrough gaps, 1-tile vertical/horizontal deduplication,
+  // board edges (col 0 / col 14), and an existing board blank tile.
+  const char *midgame_cgps[] = {
+      "15/15/15/15/15/3SIXAT7/3ODHYW7/3ZEEFE7/15/15/15/15/15/15/15 / 0/0 0",
+      "A13R/15/15/15/7A7/5Q2J6/5UVAE6/5I2u6/5Z9/15/15/15/15/15/14A / 0/0 0",
+  };
+  const char *midgame_bf_racks[] = {"AEIR", "AEI?", "E??", "AA?", "S", "?"};
+  const int num_midgame_bf_racks =
+      (int)(sizeof(midgame_bf_racks) / sizeof(midgame_bf_racks[0]));
+  for (int board_idx = 0; board_idx < 2; board_idx++) {
+    for (int rack_idx = 0; rack_idx < num_midgame_bf_racks; rack_idx++) {
+      load_cgp_or_die(game, midgame_cgps[board_idx]);
+      rack_set_to_string(ld, player0_rack, midgame_bf_racks[rack_idx]);
+      assert_wordsmog_position_parity(game, MOVE_SORT_EQUITY, true, true);
+      assert_wordsmog_position_parity(game, MOVE_SORT_SCORE, true, false);
+    }
+  }
+
+  // 3. Brute-force parity in endgame (empty bag) with MOVE_SORT_EQUITY.
+  const char *endgame_bf_racks[] = {"AEIR", "EI?", "A??"};
+  for (int rack_idx = 0; rack_idx < 3; rack_idx++) {
+    load_cgp_or_die(game, midgame_cgps[1]);
+    rack_set_to_string(ld, player0_rack, endgame_bf_racks[rack_idx]);
+    Bag *bag = game_get_bag(game);
+    while (!bag_is_empty(bag)) {
+      bag_draw_random_letter(bag, 0);
+    }
+    assert_wordsmog_position_parity(game, MOVE_SORT_EQUITY, true, true);
+  }
+
+  // 4. Full 7-tile rack cross-mode parity (0-, 1-, and 2-blank opening and
+  // midgame positions).
+  const char *exhaustive_full_racks[] = {"AEINRST", "JQVWX??", "JQVWXZ?"};
+  for (int rack_idx = 0; rack_idx < 3; rack_idx++) {
+    load_cgp_or_die(game, EMPTY_CGP);
+    rack_set_to_string(ld, player0_rack, exhaustive_full_racks[rack_idx]);
+    assert_wordsmog_position_parity(game, MOVE_SORT_EQUITY, false, true);
+  }
+  const char *large_opening_racks[] = {"AEINRS?", "AEINR??", "EEEINR?"};
+  for (int rack_idx = 0; rack_idx < 3; rack_idx++) {
+    load_cgp_or_die(game, EMPTY_CGP);
+    rack_set_to_string(ld, player0_rack, large_opening_racks[rack_idx]);
+    assert_wordsmog_large_rack_parity(game);
+  }
+  const char *large_midgame_racks[] = {"AEINRST", "AEINRS?", "AEINR??",
+                                       "PINLIK?", "BDFKM??"};
+  for (int rack_idx = 0; rack_idx < 5; rack_idx++) {
+    load_cgp_or_die(game, midgame_cgps[0]);
+    rack_set_to_string(ld, player0_rack, large_midgame_racks[rack_idx]);
+    assert_wordsmog_large_rack_parity(game);
+  }
+
+  // 5. Custom blank score (english_blank_is_5) brute-force + 7-tile parity.
+  game_destroy(game);
+  load_and_exec_config_or_die(config, "set -ld english_blank_is_5");
+  game = config_game_create(config);
+  ld = game_get_ld(game);
+  player0_rack = player_get_rack(game_get_player(game, 0));
+
+  load_cgp_or_die(game, EMPTY_CGP);
+  rack_set_to_string(ld, player0_rack, "AEIO?");
+  assert_wordsmog_position_parity(game, MOVE_SORT_EQUITY, true, true);
+
+  load_cgp_or_die(game, midgame_cgps[0]);
+  rack_set_to_string(ld, player0_rack, "AE??");
+  assert_wordsmog_position_parity(game, MOVE_SORT_EQUITY, true, true);
+
+  load_cgp_or_die(game, EMPTY_CGP);
+  rack_set_to_string(ld, player0_rack, "AEIINO?");
+  assert_wordsmog_large_rack_parity(game);
+
+  game_destroy(game);
+  config_destroy(config);
+
+  // 6. PAT-active WordSmog BEST vs ALL parity (exercises non-DP fallback).
+  Config *pat_config = config_create_or_die(
+      "set -lex CSW21_alpha -wmp false -var wordsmog -pat CSW21 "
+      "-s1 equity -s2 equity -r1 best -r2 best -numplays 1");
+  Game *pat_game = config_game_create(pat_config);
+  load_cgp_or_die(pat_game, midgame_cgps[0]);
+  rack_set_to_string(game_get_ld(pat_game),
+                     player_get_rack(game_get_player(pat_game, 0)), "AEI?");
+  assert_wordsmog_position_parity(pat_game, MOVE_SORT_EQUITY, false, false);
+  game_destroy(pat_game);
+  config_destroy(pat_config);
+}
+
 void consistent_tiebreaking_test(void) {
   Config *config =
       config_create_or_die("set -l1 CSW21 -l2 NWL20 -s1 equity -s2 equity "
@@ -1992,6 +2850,7 @@ void test_move_gen(void) {
   distinct_lexica_test(true);
   consistent_tiebreaking_test();
   wordsmog_test();
+  wordsmog_parity_test();
   wordsmog_with_wordmap_test();
   movegen_game_update_test();
   movegen_var_bingo_bonus_test();
