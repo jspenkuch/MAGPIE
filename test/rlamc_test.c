@@ -88,6 +88,7 @@
 #include "../src/compat/cpthread_defs.h"
 #include "../src/compat/ctime.h"
 #include "../src/def/equity_defs.h"
+#include "../src/def/game_defs.h"
 #include "../src/def/game_history_defs.h"
 #include "../src/def/lamc_defs.h"
 #include "../src/def/letter_distribution_defs.h"
@@ -183,6 +184,10 @@ enum {
   RLAMC_TEST_EMPTY_BAG_CGPS = 2,
   // The length scale multiples a depth 1 LAMC fit chooses among.
   RLAMC_TEST_LENGTH_MULTIPLES = 3,
+  // Pre-endgame parity test reference parameters (matching rlamc.c).
+  RLAMC_TEST_PEG_MAX_CANDIDATES = 1024,
+  RLAMC_TEST_PEG_SCREEN = 8,
+  RLAMC_TEST_PEG_FINAL = 48,
 };
 
 // The relative slack a brute-force farthest pick allows a near tie, whose
@@ -1935,6 +1940,421 @@ static void test_rlamc_pre_endgame_play_finalists(void) {
   // Seed 8's third play wins the screen at +45 but only 8/9 of the full
   // weight. The 29th is the first to win every scenario.
   assert(rlamc_test_peg_picks_best(config, 8, 2, 45));
+  config_destroy(config);
+}
+
+typedef struct RlamcTestPegRefScenarios {
+  uint8_t unseen[MAX_ALPHABET_SIZE];
+  int ld_size;
+  int mover;
+  int drawn_count;
+  int remaining_count;
+  MachineLetter drawn[RLAMC_PEG_BAG];
+  MachineLetter remaining[RLAMC_PEG_BAG];
+  double weight_sum;
+  double utility_sum;
+  int stride;
+  int dealt;
+} RlamcTestPegRefScenarios;
+
+static double
+rlamc_test_peg_ref_playout(const RlamcEval *eval, const Game *peg_template,
+                           Game *scratch_game, MoveList *reply_list,
+                           const RlamcTestPegRefScenarios *scenarios) {
+  game_copy(scratch_game, peg_template);
+  game_set_backup_mode(scratch_game, BACKUP_MODE_OFF);
+  const int mover = scenarios->mover;
+  Rack *other_rack = player_get_rack(game_get_player(scratch_game, 1 - mover));
+  Rack *mover_rack = player_get_rack(game_get_player(scratch_game, mover));
+  rack_reset(other_rack);
+  for (int ml = 0; ml < scenarios->ld_size; ml++) {
+    for (int count = 0; count < scenarios->unseen[ml]; count++) {
+      rack_add_letter(other_rack, (MachineLetter)ml);
+    }
+  }
+  bag_set_to_tiles(game_get_bag(scratch_game), scenarios->remaining,
+                   scenarios->remaining_count);
+  for (int tile_idx = 0; tile_idx < scenarios->drawn_count; tile_idx++) {
+    rack_add_letter(mover_rack, scenarios->drawn[tile_idx]);
+  }
+  if (game_get_game_end_reason(scratch_game) ==
+      GAME_END_REASON_CONSECUTIVE_ZEROS) {
+    const LetterDistribution *ld = game_get_ld(scratch_game);
+    for (int player_idx = 0; player_idx < 2; player_idx++) {
+      Player *player = game_get_player(scratch_game, player_idx);
+      player_add_to_score(
+          player, calculate_end_rack_penalty(player_get_rack(player), ld));
+    }
+  } else if (!rack_is_empty(mover_rack)) {
+    game_set_game_end_reason(scratch_game, GAME_END_REASON_NONE);
+  }
+  for (int ply = 0;
+       ply < RLAMC_TEST_FINISH_MAX_PLIES && !game_over(scratch_game); ply++) {
+    play_move(get_top_equity_move(scratch_game, reply_list), scratch_game,
+              NULL);
+  }
+  const Equity spread =
+      player_get_score(game_get_player(scratch_game, mover)) -
+      player_get_score(game_get_player(scratch_game, 1 - mover));
+  if (game_get_game_end_reason(scratch_game) != GAME_END_REASON_NONE) {
+    if (spread == 0) {
+      return 0.5;
+    }
+    return spread > 0 ? 1.0 : 0.0;
+  }
+  const int on_turn = game_get_player_on_turn_index(scratch_game);
+  int spread_int = (int)lround(equity_to_double(spread));
+  if (on_turn != mover) {
+    spread_int = -spread_int;
+  }
+  const int bag_tiles = bag_get_letters(game_get_bag(scratch_game));
+  const int on_turn_rack = rack_get_total_letters(
+      player_get_rack(game_get_player(scratch_game, on_turn)));
+  const int off_turn_rack = rack_get_total_letters(
+      player_get_rack(game_get_player(scratch_game, 1 - on_turn)));
+  double win_pct = (double)win_pct_get(
+      eval->win_pcts, spread_int, (unsigned int)bag_tiles,
+      (unsigned int)on_turn_rack, (unsigned int)off_turn_rack);
+  if (on_turn != mover) {
+    win_pct = 1.0 - win_pct;
+  }
+  return win_pct;
+}
+
+static void rlamc_test_peg_ref_deal_remaining(
+    const RlamcEval *eval, const Game *peg_template, Game *scratch_game,
+    MoveList *reply_list, RlamcTestPegRefScenarios *scenarios,
+    const int tile_idx, const double weight) {
+  if (tile_idx >= scenarios->remaining_count || tile_idx >= RLAMC_PEG_BAG) {
+    if (scenarios->dealt++ % scenarios->stride != 0) {
+      return;
+    }
+    scenarios->utility_sum +=
+        weight * rlamc_test_peg_ref_playout(eval, peg_template, scratch_game,
+                                            reply_list, scenarios);
+    scenarios->weight_sum += weight;
+    return;
+  }
+  for (int ml = 0; ml < scenarios->ld_size; ml++) {
+    const int count = scenarios->unseen[ml];
+    if (count == 0) {
+      continue;
+    }
+    scenarios->unseen[ml]--;
+    scenarios->remaining[tile_idx] = (MachineLetter)ml;
+    rlamc_test_peg_ref_deal_remaining(eval, peg_template, scratch_game,
+                                      reply_list, scenarios, tile_idx + 1,
+                                      weight * count);
+    scenarios->unseen[ml]++;
+  }
+}
+
+static void rlamc_test_peg_ref_deal_drawn(const RlamcEval *eval,
+                                          const Game *peg_template,
+                                          Game *scratch_game,
+                                          MoveList *reply_list,
+                                          RlamcTestPegRefScenarios *scenarios,
+                                          const int tile_idx,
+                                          const int first_ml,
+                                          const double weight) {
+  if (tile_idx >= scenarios->drawn_count || tile_idx >= RLAMC_PEG_BAG) {
+    rlamc_test_peg_ref_deal_remaining(eval, peg_template, scratch_game,
+                                      reply_list, scenarios, 0, weight);
+    return;
+  }
+  for (int ml = first_ml; ml < scenarios->ld_size; ml++) {
+    const int count = scenarios->unseen[ml];
+    if (count == 0) {
+      continue;
+    }
+    int copies = 1;
+    while (copies <= tile_idx &&
+           scenarios->drawn[tile_idx - copies] == (MachineLetter)ml) {
+      copies++;
+    }
+    scenarios->unseen[ml]--;
+    scenarios->drawn[tile_idx] = (MachineLetter)ml;
+    rlamc_test_peg_ref_deal_drawn(eval, peg_template, scratch_game, reply_list,
+                                  scenarios, tile_idx + 1, ml,
+                                  weight * count / copies);
+    scenarios->unseen[ml]++;
+  }
+}
+
+static double rlamc_test_peg_ref_value(const RlamcEval *eval, const Game *game,
+                                       const Move *candidate, const int stride,
+                                       Game *peg_template, Game *scratch_game,
+                                       MoveList *reply_list) {
+  const int bag_tiles = bag_get_letters(game_get_bag(game));
+  RlamcTestPegRefScenarios scenarios;
+  const int mover = game_get_player_on_turn_index(game);
+  scenarios.mover = mover;
+  scenarios.ld_size = ld_get_size(game_get_ld(game));
+  memset(scenarios.unseen, 0, sizeof(scenarios.unseen));
+  MachineLetter bag_letters[RLAMC_PEG_BAG];
+  const int bag_count = bag_peek_tiles(game_get_bag(game), bag_letters);
+  for (int tile_idx = 0; tile_idx < bag_count; tile_idx++) {
+    scenarios.unseen[bag_letters[tile_idx]]++;
+  }
+  const Rack *other_rack = player_get_rack(game_get_player(game, 1 - mover));
+  for (int ml = 0; ml < scenarios.ld_size; ml++) {
+    scenarios.unseen[ml] += (uint8_t)rack_get_letter(other_rack, ml);
+  }
+  game_copy(peg_template, game);
+  game_set_backup_mode(peg_template, BACKUP_MODE_OFF);
+  play_move_without_drawing_tiles(candidate, peg_template);
+  int drawn = 0;
+  if (move_get_type(candidate) == GAME_EVENT_TILE_PLACEMENT_MOVE) {
+    drawn = move_get_tiles_played(candidate);
+  }
+  if (drawn > bag_tiles) {
+    drawn = bag_tiles;
+  }
+  scenarios.drawn_count = drawn;
+  scenarios.remaining_count = bag_tiles - drawn;
+  scenarios.weight_sum = 0.0;
+  scenarios.utility_sum = 0.0;
+  scenarios.stride = stride;
+  scenarios.dealt = 0;
+  rlamc_test_peg_ref_deal_drawn(eval, peg_template, scratch_game, reply_list,
+                                &scenarios, 0, 0, 1.0);
+  return scenarios.utility_sum / scenarios.weight_sum;
+}
+
+static void rlamc_test_peg_ref_best_play(const RlamcEval *eval,
+                                         const Game *game, MoveList *cand_list,
+                                         Game *peg_template, Game *scratch_game,
+                                         MoveList *reply_list, Move *out) {
+  const int bag_tiles = bag_get_letters(game_get_bag(game));
+  move_list_reset(cand_list);
+  const int count = lamc_generate_plays(game, cand_list, MOVE_SORT_EQUITY);
+  lamc_keep_pass(cand_list);
+  const bool screen = bag_tiles > 1 && count > RLAMC_TEST_PEG_FINAL;
+  const int num_finalists = screen ? RLAMC_TEST_PEG_FINAL : count;
+  double screened[RLAMC_TEST_PEG_MAX_CANDIDATES];
+  int order[RLAMC_TEST_PEG_MAX_CANDIDATES];
+  int pending_count = 0;
+  int num_evaluated = 0;
+  int best_idx = 0;
+  double best_utility = -INFINITY;
+  for (int cand_idx = 0; cand_idx < count; cand_idx++) {
+    const Move *candidate = move_list_get_move(cand_list, cand_idx);
+    if (screen) {
+      screened[cand_idx] = rlamc_test_peg_ref_value(
+          eval, game, candidate, RLAMC_TEST_PEG_SCREEN, peg_template,
+          scratch_game, reply_list);
+      if (screened[cand_idx] < 1.0) {
+        order[pending_count++] = cand_idx;
+        continue;
+      }
+    }
+    const double utility = rlamc_test_peg_ref_value(
+        eval, game, candidate, 1, peg_template, scratch_game, reply_list);
+    if (utility > best_utility) {
+      best_utility = utility;
+      best_idx = cand_idx;
+    }
+    num_evaluated++;
+    if (best_utility == 1.0 || num_evaluated == num_finalists) {
+      move_copy(out, move_list_get_move(cand_list, best_idx));
+      return;
+    }
+  }
+  for (int slot_idx = 0; slot_idx < num_finalists - num_evaluated; slot_idx++) {
+    int best_pending_idx = slot_idx;
+    for (int pending_idx = slot_idx + 1; pending_idx < pending_count;
+         pending_idx++) {
+      const double value = screened[order[pending_idx]];
+      const double best = screened[order[best_pending_idx]];
+      if (value > best ||
+          (value == best && order[pending_idx] < order[best_pending_idx])) {
+        best_pending_idx = pending_idx;
+      }
+    }
+    const int cand_idx = order[best_pending_idx];
+    order[best_pending_idx] = order[slot_idx];
+    const double utility = rlamc_test_peg_ref_value(
+        eval, game, move_list_get_move(cand_list, cand_idx), 1, peg_template,
+        scratch_game, reply_list);
+    if (utility > best_utility) {
+      best_utility = utility;
+      best_idx = cand_idx;
+    }
+  }
+  move_copy(out, move_list_get_move(cand_list, best_idx));
+}
+
+// Multi-seed parity check across 100+ bag-1 and bag-2 positions comparing
+// rlamc_pre_endgame_play (with branch-and-bound cutoffs, rollout board undo,
+// finish cache integration, and best-move carry) against an independent
+// unpruned reference without finish-cache or cutoff reuse.
+static void test_rlamc_pre_endgame_play_parity(void) {
+  Config *config = config_create_or_die(
+      "set -lex CSW21 -wmp true -s1 equity -s2 equity -r1 all -r2 all "
+      "-threads 1");
+  load_and_exec_config_or_die(config, "cgp " EMPTY_CGP_WITHOUT_OPTIONS);
+  ErrorStack *error_stack = error_stack_create();
+  config_load_win_pcts(config, error_stack);
+  assert(error_stack_is_empty(error_stack));
+  error_stack_destroy(error_stack);
+  const RlamcEval eval = {
+      .win_pcts = config_get_win_pcts(config),
+      .utility_w_winpct = 1.0,
+      .utility_w_spread = 0.0,
+      .utility_spread_scale = 100.0,
+      .finish_endgame = true,
+  };
+  const RlamcArgs args = rlamc_test_args_of("-rlamc true");
+  Game *game = config_get_game(config);
+  CrossSetCache *cache = cross_set_cache_create(16);
+  RlamcWorker *warm_worker = rlamc_worker_create(game, cache);
+  Game *peg_template = game_duplicate(game);
+  Game *scratch_game = game_duplicate(game);
+  MoveList *cand_list = move_list_create(RLAMC_TEST_PEG_MAX_CANDIDATES);
+  MoveList *reply_list = move_list_create(1);
+
+  const int target_per_bag = 55;
+  int bag_counts[2] = {0, 0};
+  int full_ref_counts[2] = {0, 0};
+  const int full_ref_per_bag = 8;
+  uint64_t choice_hash = FNV_64_OFFSET_BASIS;
+  double peg_play_seconds = 0.0;
+  double peg_play_warm_seconds = 0.0;
+
+  for (uint64_t seed = 1;
+       bag_counts[0] < target_per_bag || bag_counts[1] < target_per_bag;
+       seed++) {
+    if (!rlamc_test_play_to_small_bag(config, seed)) {
+      continue;
+    }
+    const int bag_tiles = bag_get_letters(game_get_bag(game));
+    if (bag_counts[bag_tiles - 1] >= target_per_bag) {
+      continue;
+    }
+    bag_counts[bag_tiles - 1]++;
+    const int mover = game_get_player_on_turn_index(game);
+    const int spread = (int)((seed * 7) % 13) * 5 - 30;
+    player_set_score(game_get_player(game, 1 - mover), int_to_equity(300));
+    player_set_score(game_get_player(game, mover), int_to_equity(300 + spread));
+
+    // Cold worker (fresh finish cache and carry).
+    RlamcWorker *cold_worker = rlamc_worker_create(game, cache);
+    const int64_t start_cold = ctimer_monotonic_ns();
+    Move cold_chosen;
+    move_copy(&cold_chosen,
+              rlamc_pre_endgame_play(cold_worker, &args, &eval, game, 0));
+    peg_play_seconds += (double)(ctimer_monotonic_ns() - start_cold) / 1e9;
+
+    // Warm worker (shared finish cache across positions).
+    const int64_t start_warm = ctimer_monotonic_ns();
+    Move warm_chosen;
+    move_copy(&warm_chosen,
+              rlamc_pre_endgame_play(warm_worker, &args, &eval, game, 0));
+    peg_play_warm_seconds += (double)(ctimer_monotonic_ns() - start_warm) / 1e9;
+    assert(compare_moves_without_equity(&cold_chosen, &warm_chosen, true) ==
+           -1);
+
+    // Hash the chosen move for reproducible before/after comparison.
+    choice_hash = fnv64a_step(choice_hash, seed);
+    choice_hash =
+        fnv64a_step(choice_hash, (uint64_t)move_get_type(&cold_chosen));
+    choice_hash =
+        fnv64a_step(choice_hash, (uint64_t)move_get_row_start(&cold_chosen));
+    choice_hash =
+        fnv64a_step(choice_hash, (uint64_t)move_get_col_start(&cold_chosen));
+    choice_hash =
+        fnv64a_step(choice_hash, (uint64_t)move_get_dir(&cold_chosen));
+    choice_hash =
+        fnv64a_step(choice_hash, (uint64_t)move_get_score(&cold_chosen));
+    for (int tile_idx = 0; tile_idx < move_get_tiles_length(&cold_chosen);
+         tile_idx++) {
+      choice_hash = fnv64a_step(
+          choice_hash, (uint64_t)move_get_tile(&cold_chosen, tile_idx));
+    }
+
+    // Exact value parity between rlamc_pre_endgame_value (uses rlamc_finish
+    // and rollout board undo) and plain reference playouts on the chosen play,
+    // top static play, and pass across all 110 positions.
+    move_list_reset(cand_list);
+    const int count = lamc_generate_plays(game, cand_list, MOVE_SORT_EQUITY);
+    lamc_keep_pass(cand_list);
+    const Move *checks[3] = {
+        &cold_chosen,
+        move_list_get_move(cand_list, 0),
+        move_list_get_move(cand_list, count - 1),
+    };
+    for (int check_idx = 0; check_idx < 3; check_idx++) {
+      const double fast_val =
+          rlamc_pre_endgame_value(warm_worker, &eval, game, checks[check_idx]);
+      const double ref_val = rlamc_test_peg_ref_value(
+          &eval, game, checks[check_idx], 1, peg_template, scratch_game,
+          reply_list);
+      assert(fabs(fast_val - ref_val) <= 1e-12);
+    }
+
+    // Re-evaluate with a shifted spread on the same warm worker: misses
+    // peg_keys (spread is part of peg_key) while hitting finish_keys (spread
+    // is not part of finish_key).
+    player_set_score(game_get_player(game, mover),
+                     int_to_equity(300 + spread + 7));
+    Move shifted_warm;
+    move_copy(&shifted_warm,
+              rlamc_pre_endgame_play(warm_worker, &args, &eval, game, 0));
+    rlamc_worker_reset(cold_worker, 1);
+    Move shifted_cold;
+    move_copy(&shifted_cold,
+              rlamc_pre_endgame_play(cold_worker, &args, &eval, game, 0));
+    assert(compare_moves_without_equity(&shifted_warm, &shifted_cold, true) ==
+           -1);
+    player_set_score(game_get_player(game, mover), int_to_equity(300 + spread));
+
+    // Full independent no-cutoff, no-finish-cache reference search on a
+    // diverse sample of bag-1 and bag-2 positions (or all positions when
+    // RLAMC_PEG_FULL_REF is set), plus no-cutoff verification on every bag-1
+    // position.
+    if (getenv("RLAMC_PEG_FULL_REF") != NULL ||
+        full_ref_counts[bag_tiles - 1] < full_ref_per_bag) {
+      full_ref_counts[bag_tiles - 1]++;
+      Move ref_chosen;
+      rlamc_test_peg_ref_best_play(&eval, game, cand_list, peg_template,
+                                   scratch_game, reply_list, &ref_chosen);
+      assert(compare_moves_without_equity(&cold_chosen, &ref_chosen, true) ==
+             -1);
+    } else if (bag_tiles == 1) {
+      // No-cutoff exact choice verification on all remaining bag-1 positions.
+      int best_idx = 0;
+      double best_val = -INFINITY;
+      for (int cand_idx = 0; cand_idx < count; cand_idx++) {
+        const double val = rlamc_pre_endgame_value(
+            warm_worker, &eval, game, move_list_get_move(cand_list, cand_idx));
+        if (val > best_val) {
+          best_val = val;
+          best_idx = cand_idx;
+        }
+        if (best_val == 1.0) {
+          break;
+        }
+      }
+      assert(compare_moves_without_equity(
+                 &cold_chosen, move_list_get_move(cand_list, best_idx),
+                 true) == -1);
+    }
+
+    rlamc_worker_destroy(cold_worker);
+  }
+  assert(bag_counts[0] == target_per_bag && bag_counts[1] == target_per_bag);
+  if (getenv("RLAMC_PEG_BENCH")) {
+    printf("RLAMC_PEG_PARITY: %d bag-1 + %d bag-2 positions, hash %016llx, "
+           "cold %.3f s, warm %.3f s\n",
+           bag_counts[0], bag_counts[1], (unsigned long long)choice_hash,
+           peg_play_seconds, peg_play_warm_seconds);
+  }
+  move_list_destroy(reply_list);
+  move_list_destroy(cand_list);
+  game_destroy(scratch_game);
+  game_destroy(peg_template);
+  rlamc_worker_destroy(warm_worker);
+  cross_set_cache_destroy(cache);
   config_destroy(config);
 }
 
@@ -4156,6 +4576,7 @@ void test_rlamc(void) {
   test_rlamc_low_bag();
   test_rlamc_pre_endgame_play();
   test_rlamc_pre_endgame_play_finalists();
+  test_rlamc_pre_endgame_play_parity();
   test_rlamc_pre_endgame_root_bag();
   test_rlamc_late_game_caches();
   test_rlamc_reused_sim_ctx();
