@@ -2127,7 +2127,7 @@ static void test_peg_main_progress_detail(void) {
       "WE3R1V7/AT5E7/G6D7 ENOSTXY/ACEISUY 356/378 0 -lex NWL20";
   Config *config = config_create_or_die("set -threads 4 -s1 score -s2 score");
   load_and_exec_config_or_die(config, cgp);
-  Game *game = config_get_game(config);
+  const Game *game = config_get_game(config);
   ErrorStack *error_stack = error_stack_create();
 
   PegCallbackCounters counters;
@@ -2452,7 +2452,7 @@ static void test_peg_main_inner_top_k(void) {
       "3QUOIT1PINNER/4RENEGADE2P ACDIOT?/AIIIOSU 431/392 0 -lex CSW24";
   Config *config = config_create_or_die("set -threads 4 -s1 score -s2 score");
   load_and_exec_config_or_die(config, cgp);
-  Game *game = config_get_game(config);
+  const Game *game = config_get_game(config);
   ErrorStack *error_stack = error_stack_create();
 
   // Pick a one-tile play: with 2 in the bag the mover then draws only one, so
@@ -3112,6 +3112,542 @@ static void test_peg_outcomes_string(void) {
   assert_outcomes_eq(tie_majority, 5, "W: A, L: B, otherwise ties");
 }
 
+// ----- Lane 2 nested-PEG cache, cutoff & prune-cache parity tests ----------
+
+enum {
+  PEG_LANE2_MAX_THREADS_CASES = 2,
+  PEG_LANE2_ONLY_PAIR = 2,
+};
+
+// Finds the scenario row in `outcomes` matching (drawn, remaining), or NULL.
+static const PegPerScenario *
+peg_find_scenario_row(const PegCandOutcomes *outcomes, const char *drawn,
+                      const char *remaining) {
+  for (int row_idx = 0; row_idx < outcomes->n_rows; row_idx++) {
+    const PegPerScenario *row = &outcomes->rows[row_idx];
+    if (strings_equal(row->drawn, drawn) &&
+        strings_equal(row->remaining, remaining)) {
+      return row;
+    }
+  }
+  return NULL;
+}
+
+// Finds the candidate outcome record in `result` matching `move`, or NULL.
+static const PegCandOutcomes *peg_find_cand_outcomes(const PegResult *result,
+                                                     const Move *move) {
+  for (int oc_idx = 0; oc_idx < result->n_cand_outcomes; oc_idx++) {
+    if (compare_moves_without_equity(&result->cand_outcomes[oc_idx].move, move,
+                                     true) == -1) {
+      return &result->cand_outcomes[oc_idx];
+    }
+  }
+  return NULL;
+}
+
+// Inner first-win branch-and-bound cutoff must preserve exact lowest-index
+// tie-breaking across thread counts (1, 4), across both single-stage and
+// multi-stage inner schedules, and across hoisted vs per-scenario inner
+// choices.
+static void test_peg_nested_cutoff_tiebreak_parity(void) {
+  const char *cgp =
+      "cgp 7R7/1P3BROADAxES1/RIOJA2N5U1/1N1U1C1I5B1/1O1GIO1O5AW/"
+      "1C1AMMON5HI/1L2PE8T/1E1FARLS6I/1S2V2U6N/3FEZ1R1S4G/1QUEsO1TIT5/"
+      "HING3ADO5/6AXEL5/6WEEN5/6ED7 EEKLRTY/ 378/403 0 -lex CSW24";
+  Config *config = config_create_or_die("set -threads 1 -s1 score -s2 score");
+  load_and_exec_config_or_die(config, cgp);
+  const Game *game = config_get_game(config);
+  ErrorStack *error_stack = error_stack_create();
+
+  MoveList *gen_ml = move_list_create(4096);
+  const MoveGenArgs gen_args = {
+      .game = game,
+      .move_list = gen_ml,
+      .move_record_type = MOVE_RECORD_ALL,
+      .move_sort_type = MOVE_SORT_EQUITY,
+      .override_kwg = NULL,
+      .eq_margin_movegen = 0,
+      .target_equity = EQUITY_MAX_VALUE,
+  };
+  generate_moves(&gen_args);
+  move_list_sort_moves(gen_ml);
+  const Move *one_tile = NULL;
+  for (int move_idx = 0; move_idx < move_list_get_count(gen_ml); move_idx++) {
+    const Move *move = move_list_get_move(gen_ml, move_idx);
+    if (move_get_type(move) == GAME_EVENT_TILE_PLACEMENT_MOVE &&
+        move_get_tiles_played(move) == 1) {
+      one_tile = move;
+      break;
+    }
+  }
+  assert(one_tile != NULL);
+  Move pass;
+  move_set_as_pass(&pass);
+  const Move *only_moves[PEG_LANE2_ONLY_PAIR] = {one_tile, &pass};
+
+  static const int complete_stage[] = {INT_MAX};
+  static const int multi_inner_caps[] = {4, 2};
+  const int thread_counts[PEG_LANE2_MAX_THREADS_CASES] = {1, 4};
+
+  // Run both single-stage (flat inner cap 6 on {one_tile, pass}, 2-ply) and
+  // multi-stage ({4, 2} on {one_tile}, 2 stages at 2-ply) inner cascades with
+  // first_win = true, checking exact parity across threads and hoisted vs
+  // per-scenario choices.
+  for (int sched_mode = 0; sched_mode < 2; sched_mode++) {
+    const int n_only = sched_mode == 0 ? PEG_LANE2_ONLY_PAIR : 1;
+    PegResult baseline;
+    memset(&baseline, 0, sizeof(baseline));
+    for (int run_idx = 0; run_idx < PEG_LANE2_MAX_THREADS_CASES * 2;
+         run_idx++) {
+      PegArgs args;
+      memset(&args, 0, sizeof(args));
+      args.game = game;
+      args.thread_control = config_get_thread_control(config);
+      args.num_threads = thread_counts[run_idx / 2];
+      args.tt_fraction_of_mem = 0.02;
+      args.exhaustive_plies = 2;
+      args.stage_top_k = complete_stage;
+      args.num_stages = 1;
+      args.opp_model = PEG_OPP_RATIONAL;
+      args.nested_enabled = true;
+      args.nested_score_actual = true;
+      args.nested_choose_per_scenario = (run_idx % 2) == 1;
+      args.nested_stride = 1;
+      args.nested_emptier_ply_cap = 2;
+      args.nested_max_depth = 1;
+      if (sched_mode == 0) {
+        args.nested_cand_cap = 6;
+      } else {
+        args.nested_cand_caps = multi_inner_caps;
+        args.nested_n_cand_caps = 2;
+        args.exhaustive_plies = 3;
+      }
+      args.first_win = true;
+      args.early_cutoff = false;
+      args.only_moves = only_moves;
+      args.n_only_moves = n_only;
+      args.include_per_scenario = true;
+
+      PegResult current;
+      memset(&current, 0, sizeof(current));
+      peg_solve(&args, &current, error_stack);
+      assert(error_stack_is_empty(error_stack));
+      assert(current.n_top_cands == n_only);
+      if (run_idx == 0) {
+        baseline = current;
+      } else {
+        for (int cand_idx = 0; cand_idx < n_only; cand_idx++) {
+          const PegRankedCand *ref = &baseline.top_cands[cand_idx];
+          const PegRankedCand *got = &current.top_cands[cand_idx];
+          assert_moves_are_equal(&ref->move, &got->move);
+          assert(got->win_count == ref->win_count);
+          assert(got->tie_count == ref->tie_count);
+          assert(got->weight_sum == ref->weight_sum);
+          assert(got->n_scenarios == ref->n_scenarios);
+        }
+        const PegCandOutcomes *ref_oc =
+            peg_find_cand_outcomes(&baseline, one_tile);
+        const PegCandOutcomes *got_oc =
+            peg_find_cand_outcomes(&current, one_tile);
+        assert(ref_oc != NULL && got_oc != NULL);
+        assert(ref_oc->n_rows == got_oc->n_rows);
+        for (int row_idx = 0; row_idx < ref_oc->n_rows; row_idx++) {
+          const PegPerScenario *ref_row = &ref_oc->rows[row_idx];
+          const PegPerScenario *got_row = peg_find_scenario_row(
+              got_oc, ref_row->drawn, ref_row->remaining);
+          assert(got_row != NULL);
+          assert((got_row->mover_total > 0) == (ref_row->mover_total > 0));
+          assert((got_row->mover_total < 0) == (ref_row->mover_total < 0));
+        }
+        peg_result_destroy(&current);
+      }
+    }
+    peg_result_destroy(&baseline);
+  }
+  printf("[peg_nested_cutoff_tiebreak_parity] passed\n");
+
+  move_list_destroy(gen_ml);
+  error_stack_destroy(error_stack);
+  config_destroy(config);
+}
+
+// Reversing a 2-tile bag's order AND flipping starting_player_index (which
+// swaps whether players draw from the end or start of the bag) is an exact
+// symmetry of the entire nested game tree. Verifies both:
+// - ordered-vs-unsorted bag split reuse (pass leaves 2 tiles in the bag, so
+//   ascending XY reuses splits while descending YX must fall back when inner
+//   choice also leaves 2 unsorted tiles);
+// - draw-end handling in peg_try_reuse_split for both draw_idx == 0 and 1.
+static void test_peg_nested_bag_order_symmetry(void) {
+  const char *cgp =
+      "cgp 7R7/1P3BROADAxES1/RIOJA2N5U1/1N1U1C1I5B1/1O1GIO1O5AW/"
+      "1C1AMMON5HI/1L2PE8T/1E1FARLS6I/1S2V2U6N/3FEZ1R1S4G/1QUEsO1TIT5/"
+      "HING3ADO5/6AXEL5/6WEEN5/6ED7 EEKLRTY/ 378/403 0 -lex CSW24";
+  Config *config = config_create_or_die("set -threads 4 -s1 score -s2 score");
+  load_and_exec_config_or_die(config, cgp);
+  const Game *game = config_get_game(config);
+  ErrorStack *error_stack = error_stack_create();
+
+  MoveList *gen_ml = move_list_create(4096);
+  const MoveGenArgs gen_args = {
+      .game = game,
+      .move_list = gen_ml,
+      .move_record_type = MOVE_RECORD_ALL,
+      .move_sort_type = MOVE_SORT_EQUITY,
+      .override_kwg = NULL,
+      .eq_margin_movegen = 0,
+      .target_equity = EQUITY_MAX_VALUE,
+  };
+  generate_moves(&gen_args);
+  move_list_sort_moves(gen_ml);
+  const Move *one_tile = NULL;
+  for (int move_idx = 0; move_idx < move_list_get_count(gen_ml); move_idx++) {
+    const Move *move = move_list_get_move(gen_ml, move_idx);
+    if (move_get_type(move) == GAME_EVENT_TILE_PLACEMENT_MOVE &&
+        move_get_tiles_played(move) == 1) {
+      one_tile = move;
+      break;
+    }
+  }
+  assert(one_tile != NULL);
+  Move pass;
+  move_set_as_pass(&pass);
+  const Move *only_moves[PEG_LANE2_ONLY_PAIR] = {&pass, one_tile};
+  static const int complete_stage[] = {INT_MAX};
+
+  // Test both first_win = true and first_win = false (exact spreads).
+  for (int fw_mode = 0; fw_mode < 2; fw_mode++) {
+    const bool first_win = fw_mode == 0;
+    PegResult results[4];
+    for (int run_idx = 0; run_idx < 4; run_idx++) {
+      const int start_player = run_idx % 2;
+      const bool per_scenario = (run_idx / 2) == 1;
+      Game *run_game = game_duplicate(game);
+      game_set_starting_player_index(run_game, start_player);
+      game_set_player_on_turn_index(run_game, 0);
+
+      PegArgs args;
+      memset(&args, 0, sizeof(args));
+      args.game = run_game;
+      args.thread_control = config_get_thread_control(config);
+      args.num_threads = 4;
+      args.tt_fraction_of_mem = 0.02;
+      args.exhaustive_plies = 2;
+      args.stage_top_k = complete_stage;
+      args.num_stages = 1;
+      args.opp_model = PEG_OPP_RATIONAL;
+      args.nested_enabled = true;
+      args.nested_score_actual = true;
+      args.nested_choose_per_scenario = per_scenario;
+      args.nested_cand_cap = 3;
+      args.nested_stride = 1;
+      args.nested_emptier_ply_cap = 2;
+      args.nested_max_depth = first_win ? 2 : 1;
+      args.first_win = first_win;
+      args.early_cutoff = false;
+      args.only_moves = only_moves;
+      args.n_only_moves = PEG_LANE2_ONLY_PAIR;
+      args.include_per_scenario = true;
+
+      memset(&results[run_idx], 0, sizeof(PegResult));
+      peg_solve(&args, &results[run_idx], error_stack);
+      assert(error_stack_is_empty(error_stack));
+      game_destroy(run_game);
+    }
+
+    // All 4 runs must match on aggregate counts (and exact spreads when
+    // !first_win).
+    for (int run_idx = 1; run_idx < 4; run_idx++) {
+      assert(results[run_idx].n_top_cands == results[0].n_top_cands);
+      for (int cand_idx = 0; cand_idx < results[0].n_top_cands; cand_idx++) {
+        const PegRankedCand *ref = &results[0].top_cands[cand_idx];
+        const PegRankedCand *got = &results[run_idx].top_cands[cand_idx];
+        assert_moves_are_equal(&ref->move, &got->move);
+        assert(got->win_count == ref->win_count);
+        assert(got->tie_count == ref->tie_count);
+        assert(got->weight_sum == ref->weight_sum);
+        if (!first_win) {
+          assert(within_epsilon(got->mean_spread, ref->mean_spread));
+        }
+      }
+    }
+
+    // Exact per-ordering symmetry on pass (2 tiles left in bag): scenario
+    // remaining = "XY" with starting_player 0 must match remaining = "YX" with
+    // starting_player 1, and hoisted (run 0) must match per-scenario (run 2).
+    const PegCandOutcomes *pass_s0 = peg_find_cand_outcomes(&results[0], &pass);
+    const PegCandOutcomes *pass_s1 = peg_find_cand_outcomes(&results[1], &pass);
+    const PegCandOutcomes *pass_s0_ps =
+        peg_find_cand_outcomes(&results[2], &pass);
+    assert(pass_s0 != NULL && pass_s1 != NULL && pass_s0_ps != NULL);
+    assert(pass_s0->n_rows == pass_s1->n_rows);
+    assert(pass_s0->n_rows == pass_s0_ps->n_rows);
+    int checked_unsorted = 0;
+    for (int row_idx = 0; row_idx < pass_s0->n_rows; row_idx++) {
+      const PegPerScenario *row0 = &pass_s0->rows[row_idx];
+      const PegPerScenario *row0_ps =
+          peg_find_scenario_row(pass_s0_ps, row0->drawn, row0->remaining);
+      assert(row0_ps != NULL);
+      assert(row0_ps->mover_total == row0->mover_total);
+      assert(strlen(row0->remaining) == 2);
+      char reversed[16];
+      reversed[0] = row0->remaining[1];
+      reversed[1] = row0->remaining[0];
+      reversed[2] = '\0';
+      if (row0->remaining[0] > row0->remaining[1]) {
+        checked_unsorted++;
+      }
+      const PegPerScenario *row1_rev =
+          peg_find_scenario_row(pass_s1, row0->drawn, reversed);
+      assert(row1_rev != NULL);
+      assert(row1_rev->mover_total == row0->mover_total);
+    }
+    assert(checked_unsorted > 0);
+
+    for (int run_idx = 0; run_idx < 4; run_idx++) {
+      peg_result_destroy(&results[run_idx]);
+    }
+  }
+  printf("[peg_nested_bag_order_symmetry] passed\n");
+
+  move_list_destroy(gen_ml);
+  error_stack_destroy(error_stack);
+  config_destroy(config);
+}
+
+typedef struct PegNestedStopContext {
+  ThreadControl *thread_control;
+  atomic_int scenarios_seen;
+  int interrupt_after;
+} PegNestedStopContext;
+
+static void peg_test_interrupt_nested_on_scenario(int stage_idx, int cand_rank,
+                                                  int scenario_idx,
+                                                  int32_t value, int64_t weight,
+                                                  void *user_data) {
+  (void)cand_rank;
+  (void)scenario_idx;
+  (void)value;
+  (void)weight;
+  if (stage_idx < 1) {
+    return;
+  }
+  PegNestedStopContext *ctx = (PegNestedStopContext *)user_data;
+  if (atomic_fetch_add(&ctx->scenarios_seen, 1) + 1 >= ctx->interrupt_after) {
+    thread_control_set_status(ctx->thread_control,
+                              THREAD_CONTROL_STATUS_USER_INTERRUPT);
+  }
+}
+
+// Verifies the should_stop non-insertion safeguard on PegNestedCache:
+// 1. A candidate cut mid-nested-search by early_cutoff must not poison the
+//    shared nested caches for a protected candidate solved alongside it.
+// 2. Interrupting a nested solve via USER_INTERRUPT terminates cleanly with no
+//    leaks or corruption.
+static void test_peg_nested_should_stop_no_poison(void) {
+  const char *cgp =
+      "cgp 7R7/1P3BROADAxES1/RIOJA2N5U1/1N1U1C1I5B1/1O1GIO1O5AW/"
+      "1C1AMMON5HI/1L2PE8T/1E1FARLS6I/1S2V2U6N/3FEZ1R1S4G/1QUEsO1TIT5/"
+      "HING3ADO5/6AXEL5/6WEEN5/6ED7 EEKLRTY/ 378/403 0 -lex CSW24";
+  Config *config = config_create_or_die("set -threads 4 -s1 score -s2 score");
+  load_and_exec_config_or_die(config, cgp);
+  const Game *game = config_get_game(config);
+  ErrorStack *error_stack = error_stack_create();
+
+  MoveList *gen_ml = move_list_create(4096);
+  const MoveGenArgs gen_args = {
+      .game = game,
+      .move_list = gen_ml,
+      .move_record_type = MOVE_RECORD_ALL,
+      .move_sort_type = MOVE_SORT_EQUITY,
+      .override_kwg = NULL,
+      .eq_margin_movegen = 0,
+      .target_equity = EQUITY_MAX_VALUE,
+  };
+  generate_moves(&gen_args);
+  move_list_sort_moves(gen_ml);
+  const Move *emptier = NULL;
+  const Move *one_tile_a = NULL;
+  const Move *one_tile_b = NULL;
+  for (int move_idx = 0; move_idx < move_list_get_count(gen_ml); move_idx++) {
+    const Move *move = move_list_get_move(gen_ml, move_idx);
+    if (move_get_type(move) != GAME_EVENT_TILE_PLACEMENT_MOVE) {
+      continue;
+    }
+    const int tiles = move_get_tiles_played(move);
+    if (tiles >= 2 && emptier == NULL) {
+      emptier = move;
+    } else if (tiles == 1 && one_tile_a == NULL) {
+      one_tile_a = move;
+    } else if (tiles == 1 && one_tile_b == NULL) {
+      one_tile_b = move;
+    }
+  }
+  assert(emptier != NULL && one_tile_a != NULL && one_tile_b != NULL);
+  Move pass;
+  move_set_as_pass(&pass);
+
+  static const int complete_stage[] = {INT_MAX};
+
+  // Solve one_tile_b alone (clean reference, no cuts).
+  const Move *solo_moves[1] = {one_tile_b};
+  PegArgs base_args;
+  memset(&base_args, 0, sizeof(base_args));
+  base_args.game = game;
+  base_args.thread_control = config_get_thread_control(config);
+  base_args.num_threads = 4;
+  base_args.tt_fraction_of_mem = 0.02;
+  base_args.exhaustive_plies = 2;
+  base_args.stage_top_k = complete_stage;
+  base_args.num_stages = 1;
+  base_args.opp_model = PEG_OPP_PESSIMISTIC;
+  base_args.nested_enabled = true;
+  base_args.nested_pessimistic = true;
+  base_args.nested_score_actual = true;
+  base_args.nested_cand_cap = 8;
+  base_args.nested_stride = 1;
+  base_args.nested_emptier_ply_cap = 2;
+  base_args.nested_max_depth = 3;
+  base_args.first_win = true;
+  base_args.early_cutoff = false;
+  base_args.only_moves = solo_moves;
+  base_args.n_only_moves = 1;
+  base_args.include_per_scenario = true;
+
+  PegResult solo;
+  memset(&solo, 0, sizeof(solo));
+  peg_solve(&base_args, &solo, error_stack);
+  assert(error_stack_is_empty(error_stack));
+  assert(solo.n_top_cands == 1);
+
+  // Now solve {emptier, one_tile_a, pass, one_tile_b} with early_cutoff = true
+  // and one_tile_b protected: cut candidates share PegNestedCache with
+  // one_tile_b, whose final counts must match the solo reference exactly.
+  const Move *mixed_moves[4] = {emptier, one_tile_a, &pass, one_tile_b};
+  const Move *protect_b[1] = {one_tile_b};
+  PegArgs mixed_args = base_args;
+  mixed_args.only_moves = mixed_moves;
+  mixed_args.n_only_moves = 4;
+  mixed_args.protect_moves = protect_b;
+  mixed_args.n_protect_moves = 1;
+  mixed_args.early_cutoff = true;
+
+  PegResult mixed;
+  memset(&mixed, 0, sizeof(mixed));
+  peg_solve(&mixed_args, &mixed, error_stack);
+  assert(error_stack_is_empty(error_stack));
+  const PegRankedCand *protected_cand = peg_find_top_cand(&mixed, one_tile_b);
+  assert(protected_cand != NULL);
+  assert(!protected_cand->cut);
+  assert(protected_cand->win_count == solo.top_cands[0].win_count);
+  assert(protected_cand->tie_count == solo.top_cands[0].tie_count);
+  assert(protected_cand->weight_sum == solo.top_cands[0].weight_sum);
+  peg_result_destroy(&mixed);
+  peg_result_destroy(&solo);
+
+  // Interrupt a nested rational solve mid-flight via USER_INTERRUPT.
+  PegNestedStopContext stop_ctx;
+  stop_ctx.thread_control = config_get_thread_control(config);
+  atomic_init(&stop_ctx.scenarios_seen, 0);
+  stop_ctx.interrupt_after = 2;
+
+  PegArgs interrupt_args = base_args;
+  interrupt_args.opp_model = PEG_OPP_RATIONAL;
+  interrupt_args.nested_pessimistic = false;
+  interrupt_args.only_moves = mixed_moves;
+  interrupt_args.n_only_moves = 4;
+  interrupt_args.on_scenario_done = peg_test_interrupt_nested_on_scenario;
+  interrupt_args.user_data = &stop_ctx;
+  interrupt_args.include_per_scenario = false;
+
+  PegResult interrupted;
+  memset(&interrupted, 0, sizeof(interrupted));
+  peg_solve(&interrupt_args, &interrupted, error_stack);
+  assert(error_stack_is_empty(error_stack));
+  thread_control_set_status(stop_ctx.thread_control,
+                            THREAD_CONTROL_STATUS_STARTED);
+  peg_result_destroy(&interrupted);
+  printf("[peg_nested_should_stop_no_poison] passed\n");
+
+  move_list_destroy(gen_ml);
+  error_stack_destroy(error_stack);
+  config_destroy(config);
+}
+
+// Exercises peg_nested_endgame_value across plies = 2, 3 (below
+// PEG_NESTED_REPRUNE_MIN_PLIES, reusing parent override KWG) and plies = 4 (at
+// PEG_NESTED_REPRUNE_MIN_PLIES, exercising PegPruneCache across workers),
+// checking exact 1-thread vs 4-thread parity for both pessimistic and rational
+// nested models.
+static void test_peg_nested_prune_cache_and_plies(void) {
+  const char *cgp =
+      "cgp 1T13/1W3Q9/VERB1U9/1E1OPIUM5C1/1LAWIN1I5O1/1Y3A1E5R1/"
+      "7V4NO1/NOTArIZE1C2UN1/6ODAH2LA1/3TAHA2I2LED/2JUT4R2A1O/"
+      "3G5P4D/3R3BrIEFING/3I5L4E/3K2DESYNES1M AEFGSTX/ 370/341 0 -lex CSW21";
+  Config *config = config_create_or_die("set -threads 1 -s1 score -s2 score");
+  load_and_exec_config_or_die(config, cgp);
+  const Game *game = config_get_game(config);
+  ErrorStack *error_stack = error_stack_create();
+
+  ValidatedMoves *vms = validated_moves_create(
+      game, game_get_player_on_turn_index(game), "10I XI",
+      /*allow_phonies=*/false, /*allow_playthrough=*/true, error_stack);
+  assert(error_stack_is_empty(error_stack));
+  assert(validated_moves_get_number_of_moves(vms) >= 1);
+  const Move *only_moves[1] = {validated_moves_get_move(vms, 0)};
+  assert(move_get_tiles_played(only_moves[0]) == 1);
+  static const int complete_stage[] = {INT_MAX};
+  const int plies_cases[3] = {2, 3, 4};
+
+  for (int plies_idx = 0; plies_idx < 3; plies_idx++) {
+    const int plies = plies_cases[plies_idx];
+    for (int pess_mode = 0; pess_mode < 2; pess_mode++) {
+      const bool pessimistic = pess_mode == 0;
+      PegResult single;
+      PegResult multi;
+      memset(&single, 0, sizeof(single));
+      memset(&multi, 0, sizeof(multi));
+      for (int thread_case = 0; thread_case < 2; thread_case++) {
+        PegArgs args;
+        memset(&args, 0, sizeof(args));
+        args.game = game;
+        args.thread_control = config_get_thread_control(config);
+        args.num_threads = thread_case == 0 ? 1 : 4;
+        args.tt_fraction_of_mem = 0.02;
+        args.exhaustive_plies = plies;
+        args.stage_top_k = complete_stage;
+        args.num_stages = 1;
+        args.opp_model = pessimistic ? PEG_OPP_PESSIMISTIC : PEG_OPP_RATIONAL;
+        args.nested_enabled = true;
+        args.nested_pessimistic = pessimistic;
+        args.nested_score_actual = true;
+        args.nested_cand_cap = 4;
+        args.inner_top_k = pessimistic ? 4 : 0;
+        args.nested_stride = 1;
+        args.nested_emptier_ply_cap = plies;
+        args.nested_max_depth = 2;
+        args.first_win = true;
+        args.early_cutoff = false;
+        args.only_moves = only_moves;
+        args.n_only_moves = 1;
+        peg_solve(&args, thread_case == 0 ? &single : &multi, error_stack);
+        assert(error_stack_is_empty(error_stack));
+      }
+      assert(single.n_top_cands == 1 && multi.n_top_cands == 1);
+      assert(single.top_cands[0].win_count == multi.top_cands[0].win_count);
+      assert(single.top_cands[0].tie_count == multi.top_cands[0].tie_count);
+      assert(single.top_cands[0].weight_sum == multi.top_cands[0].weight_sum);
+      peg_result_destroy(&single);
+      peg_result_destroy(&multi);
+    }
+  }
+  printf("[peg_nested_prune_cache_and_plies] passed\n");
+
+  validated_moves_destroy(vms);
+  error_stack_destroy(error_stack);
+  config_destroy(config);
+}
+
 void test_peg(void) {
   log_set_level(LOG_FATAL);
   test_peg_outcomes_string();
@@ -3131,6 +3667,10 @@ void test_peg(void) {
   test_peg_interrupted_candidate_outcomes();
   test_peg_main_inner_top_k();
   test_peg_shared_nested_choices();
+  test_peg_nested_cutoff_tiebreak_parity();
+  test_peg_nested_bag_order_symmetry();
+  test_peg_nested_should_stop_no_poison();
+  test_peg_nested_prune_cache_and_plies();
   // Cases drawn from the macondo codebase + pre-endgame manual.
   test_peg_macondo_only_onyx();
   test_peg_shared_endgame_tt_matches_single_worker();
