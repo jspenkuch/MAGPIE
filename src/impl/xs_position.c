@@ -5,6 +5,7 @@
 #include "../util/string_util.h"
 #include "../util/xs_bits.h"
 #include "xs_codebook.h"
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -277,7 +278,9 @@ char *xs_format_cgp(const XSPosition *position) {
 typedef struct XSCandidate {
   int start;
   int step;
+  int word_len;
   const XSWord *word;
+  uint64_t mask[4];
 } XSCandidate;
 
 typedef struct XSCover {
@@ -287,19 +290,38 @@ typedef struct XSCover {
   int best_cost;
   int64_t deadline;
   unsigned visits;
+  bool expired;
 } XSCover;
 
-static int xs_cover_gain(const XSCandidate *candidate, const bool *remaining) {
+static inline int xs_popcount64(uint64_t bits) {
+#if defined(__has_builtin) && __has_builtin(__builtin_popcountll)
+  return __builtin_popcountll(bits);
+#else
   int count = 0;
-  for (size_t index = 0; index < strlen(candidate->word->word); index++) {
-    count += remaining[candidate->start + ((int)index * candidate->step)];
+  while (bits != 0) {
+    bits &= bits - 1;
+    count++;
   }
+  return count;
+#endif
+}
+
+static inline int xs_cover_gain(const XSCandidate *candidate,
+                                const uint64_t remaining[4]) {
+  const int count = xs_popcount64(candidate->mask[0] & remaining[0]) +
+                    xs_popcount64(candidate->mask[1] & remaining[1]) +
+                    xs_popcount64(candidate->mask[2] & remaining[2]) +
+                    xs_popcount64(candidate->mask[3] & remaining[3]);
   return (count * 14) - (int)candidate->word->length - 10;
 }
 
-static void xs_cover_search(XSCover *cover, const bool *remaining,
+static void xs_cover_search(XSCover *cover, const uint64_t remaining[4],
                             bool *selected, bool *excluded, int cost) {
+  if (cover->expired) {
+    return;
+  }
   if ((cover->visits++ & 63) == 0 && ctimer_monotonic_ns() >= cover->deadline) {
+    cover->expired = true;
     return;
   }
   if (cost < cover->best_cost) {
@@ -311,7 +333,7 @@ static void xs_cover_search(XSCover *cover, const bool *remaining,
   int bound = 0;
   for (int index = 0; index < cover->count; index++) {
     if (!excluded[index] && !selected[index]) {
-      int saving = xs_cover_gain(&cover->candidates[index], remaining);
+      const int saving = xs_cover_gain(&cover->candidates[index], remaining);
       if (saving > 0) {
         bound += saving;
         if (saving > gain) {
@@ -324,16 +346,16 @@ static void xs_cover_search(XSCover *cover, const bool *remaining,
   if (choice < 0 || cost - bound >= cover->best_cost) {
     return;
   }
-  bool next[225];
-  memcpy(next, remaining, 225 * sizeof(*next));
   const XSCandidate *candidate = &cover->candidates[choice];
-  for (size_t index = 0; index < strlen(candidate->word->word); index++) {
-    next[candidate->start + ((int)index * candidate->step)] = false;
-  }
+  uint64_t next[4];
+  next[0] = remaining[0] & ~candidate->mask[0];
+  next[1] = remaining[1] & ~candidate->mask[1];
+  next[2] = remaining[2] & ~candidate->mask[2];
+  next[3] = remaining[3] & ~candidate->mask[3];
   selected[choice] = true;
   xs_cover_search(cover, next, selected, excluded, cost - gain);
   selected[choice] = false;
-  if (ctimer_monotonic_ns() < cover->deadline) {
+  if (!cover->expired) {
     excluded[choice] = true;
     xs_cover_search(cover, remaining, selected, excluded, cost);
     excluded[choice] = false;
@@ -343,23 +365,29 @@ static void xs_cover_search(XSCover *cover, const bool *remaining,
 static void xs_word_board(const XSPosition *position, const XSCodebook *book,
                           unsigned search_ms, XSBuffer *out) {
   XSCover *cover = calloc_or_die(1, sizeof(*cover));
-  bool remaining[225], selected[XS_CANDIDATES] = {false},
-                       excluded[XS_CANDIDATES] = {false};
+  bool occupied_square[XS_SQUARES];
+  bool selected[XS_CANDIDATES] = {false};
+  bool excluded[XS_CANDIDATES] = {false};
+  uint64_t initial_mask[4] = {0, 0, 0, 0};
   int occupied = 0;
-  for (int square = 0; square < 225; square++) {
-    remaining[square] = position->board[square] != 0;
-    occupied += remaining[square];
+  for (int square = 0; square < XS_SQUARES; square++) {
+    occupied_square[square] = position->board[square] != 0;
+    if (occupied_square[square]) {
+      initial_mask[square >> 6] |= UINT64_C(1) << (square & 63);
+      occupied++;
+    }
   }
   for (int orientation = 0; orientation < 2; orientation++) {
-    int step = orientation ? 15 : 1;
-    for (int start = 0; start < 225; start++) {
-      if (!remaining[start] || ((orientation ? start >= 15 : start % 15 > 0) &&
-                                remaining[start - step])) {
+    const int step = orientation ? 15 : 1;
+    for (int start = 0; start < XS_SQUARES; start++) {
+      if (!occupied_square[start] ||
+          ((orientation ? start >= 15 : start % 15 > 0) &&
+           occupied_square[start - step])) {
         continue;
       }
       char word[16];
       int length = 0;
-      for (int square = start; square < 225 && remaining[square] &&
+      for (int square = start; square < XS_SQUARES && occupied_square[square] &&
                                (orientation || square / 15 == start / 15);
            square += step) {
         word[length++] = xs_upper(position->board[square]);
@@ -367,17 +395,24 @@ static void xs_word_board(const XSPosition *position, const XSCodebook *book,
       word[length] = '\0';
       const XSWord *entry = xs_codebook_find(book, word);
       if (entry) {
-        cover->candidates[cover->count++] =
-            (XSCandidate){.start = start, .step = step, .word = entry};
+        XSCandidate candidate = {
+            .start = start, .step = step, .word_len = length, .word = entry};
+        for (int letter_idx = 0; letter_idx < length; letter_idx++) {
+          const int sq = start + (letter_idx * step);
+          candidate.mask[sq >> 6] |= UINT64_C(1) << (sq & 63);
+        }
+        cover->candidates[cover->count++] = candidate;
       }
     }
   }
+  uint64_t remaining[4];
+  memcpy(remaining, initial_mask, sizeof(remaining));
   cover->best_cost = occupied * 14;
   while (true) {
     int choice = -1;
     int gain = 0;
     for (int index = 0; index < cover->count; index++) {
-      int saving = xs_cover_gain(&cover->candidates[index], remaining);
+      const int saving = xs_cover_gain(&cover->candidates[index], remaining);
       if (saving > gain) {
         gain = saving;
         choice = index;
@@ -389,15 +424,15 @@ static void xs_word_board(const XSPosition *position, const XSCodebook *book,
     cover->best[choice] = true;
     cover->best_cost -= gain;
     const XSCandidate *candidate = &cover->candidates[choice];
-    for (size_t index = 0; index < strlen(candidate->word->word); index++) {
-      remaining[candidate->start + ((int)index * candidate->step)] = false;
-    }
+    remaining[0] &= ~candidate->mask[0];
+    remaining[1] &= ~candidate->mask[1];
+    remaining[2] &= ~candidate->mask[2];
+    remaining[3] &= ~candidate->mask[3];
   }
-  for (int square = 0; square < 225; square++) {
-    remaining[square] = position->board[square] != 0;
-  }
+  memcpy(remaining, initial_mask, sizeof(remaining));
   if (search_ms) {
     cover->deadline = ctimer_monotonic_ns() + (int64_t)search_ms * 1000000;
+    cover->expired = false;
     xs_cover_search(cover, remaining, selected, excluded, occupied * 14);
   }
   int tokens = 0;
@@ -405,15 +440,14 @@ static void xs_word_board(const XSPosition *position, const XSCodebook *book,
     if (cover->best[index]) {
       tokens++;
       const XSCandidate *candidate = &cover->candidates[index];
-      for (size_t letter = 0; letter < strlen(candidate->word->word);
-           letter++) {
-        remaining[candidate->start + ((int)letter * candidate->step)] = false;
-      }
+      remaining[0] &= ~candidate->mask[0];
+      remaining[1] &= ~candidate->mask[1];
+      remaining[2] &= ~candidate->mask[2];
+      remaining[3] &= ~candidate->mask[3];
     }
   }
-  for (int square = 0; square < 225; square++) {
-    tokens += remaining[square];
-  }
+  tokens += xs_popcount64(remaining[0]) + xs_popcount64(remaining[1]) +
+            xs_popcount64(remaining[2]) + xs_popcount64(remaining[3]);
   xs_put(out, (uint32_t)tokens, 8);
   for (int index = 0; index < cover->count; index++) {
     if (cover->best[index]) {
@@ -424,8 +458,8 @@ static void xs_word_board(const XSPosition *position, const XSCodebook *book,
       xs_put(out, candidate->word->code, candidate->word->length);
     }
   }
-  for (int square = 0; square < 225; square++) {
-    if (remaining[square]) {
+  for (int square = 0; square < XS_SQUARES; square++) {
+    if ((remaining[square >> 6] & (UINT64_C(1) << (square & 63))) != 0) {
       xs_put(out, 0, 1);
       xs_put(out, (uint32_t)square, 8);
       xs_put(out, (uint32_t)(xs_upper(position->board[square]) - 'A'), 5);

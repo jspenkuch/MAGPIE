@@ -3,6 +3,7 @@
 
 #include "../ent/game.h"
 #include "../ent/opening_move.h"
+#include "../ent/rack.h"
 #include "../util/io_util.h"
 #include <stdbool.h>
 
@@ -35,5 +36,19 @@ bool opening_game_set_rack(const OpeningGame *opening_game,
 // to `error_stack`, which the caller resets or adds to.
 bool opening_game_encode_play(const OpeningGame *opening_game, const char *play,
                               OpeningMove *opening, ErrorStack *error_stack);
+
+// Stateless, thread-safe rack parser: parses `rack_string` into `rack` and
+// returns true when it is a rack of exactly RACK_SIZE tiles that a full bag
+// holds. Does not mutate `opening_game->game`.
+bool opening_game_parse_rack(const OpeningGame *opening_game,
+                             const char *rack_string, Rack *rack);
+
+// Stateless, thread-safe play validator, scorer and encoder for `rack` on the
+// empty board. Uses a zero-allocation fast path for GAME_VARIANT_CLASSIC and
+// falls back cleanly to validated_moves_create otherwise.
+bool opening_game_encode_play_for_rack(const OpeningGame *opening_game,
+                                       const Rack *rack, const char *play,
+                                       OpeningMove *opening,
+                                       ErrorStack *error_stack);
 
 #endif
