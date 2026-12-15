@@ -19,6 +19,7 @@
 #include "../src/ent/player.h"
 #include "../src/ent/rack.h"
 #include "../src/ent/thread_control.h"
+#include "../src/ent/transposition_table.h"
 #include "../src/ent/validated_move.h"
 #include "../src/ent/win_pct.h"
 #include "../src/impl/config.h"
@@ -1447,6 +1448,90 @@ static void test_challenge_stage_combinations(void) {
   config_destroy(config);
 }
 
+static bool tt_has_any_entry(const TranspositionTable *tt) {
+  const uint64_t num_elems = (uint64_t)1 << tt->size_power_of_2;
+  for (uint64_t entry_idx = 0; entry_idx < num_elems; entry_idx++) {
+    const TTEntry entry = tt_load_slot(&tt->table[entry_idx * 2]);
+    if (ttentry_valid(entry)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Verifies non-owning shared_endgame_tt reuse across PEG -> endgame
+// transitions, play_chooser_start_new_game + play_chooser_set_seed across
+// multiple games, and that play_chooser_destroy never destroys the shared TT.
+static void test_shared_endgame_tt_reuse(void) {
+  const PlayChooserStrategy zero_strategy = {0};
+  assert(zero_strategy.shared_endgame_tt == NULL);
+
+  Config *config = config_create_or_die(
+      "set -lex CSW24 -s1 equity -s2 equity -r1 all -r2 all -threads 1");
+  load_and_exec_config_or_die(
+      config, "cgp 7C6D/7H4LAR/7I2P1ALA/7VOGUE1AG/6RERAN2M1/7S1BY2O1/8OY2Id1/"
+              "5JEUX3NEW/3C1U2O3A1E/3O1M6N1B/3ZIP2OAK1E2/2TI1sTIFLERS2/"
+              "2WED5F1T2/1HIDEOUT7/VEG1N2IDOL4 AEINRST/AEINRST 372/369 0 "
+              "-lex CSW24;");
+  const Game *base_game = config_get_game(config);
+  assert(bag_get_letters(game_get_bag(base_game)) == 1);
+
+  TranspositionTable *shared_tt =
+      transposition_table_create_with_minimum(0.0, 14);
+  assert(!tt_has_any_entry(shared_tt));
+  const PlayChooserStrategy strategy = {
+      .pre_endgame_eval = PLAY_CHOOSER_EVAL_PEG,
+      .endgame_eval = PLAY_CHOOSER_EVAL_ENDGAME,
+      .fixed_seconds_per_move = 1.0,
+      .endgame_plies = 4,
+      .num_threads = 2,
+      .peg_scenario_stride = 1,
+      .shared_endgame_tt = shared_tt,
+      .seed = 100,
+  };
+  ErrorStack *error_stack = error_stack_create();
+  PlayChooser *play_chooser = play_chooser_create(&strategy);
+
+  for (int game_idx = 0; game_idx < 3; game_idx++) {
+    if (game_idx > 0) {
+      play_chooser_start_new_game(play_chooser);
+      play_chooser_set_seed(play_chooser, 100 + (uint64_t)game_idx);
+    }
+    Game *game = game_duplicate(base_game);
+    assert(bag_get_letters(game_get_bag(game)) == 1);
+    Move peg_move;
+    play_chooser_choose_move(play_chooser, game, &peg_move, error_stack);
+    assert(error_stack_is_empty(error_stack));
+    assert(tt_has_any_entry(shared_tt));
+
+    // Transition from PEG into endgame on the same chooser and shared TT.
+    drain_bag(game);
+    assert(bag_get_letters(game_get_bag(game)) == 0);
+    Move endgame_move;
+    play_chooser_choose_move(play_chooser, game, &endgame_move, error_stack);
+    assert(error_stack_is_empty(error_stack));
+    game_destroy(game);
+  }
+
+  play_chooser_destroy(play_chooser);
+
+  // Confirm shared_tt was not destroyed by play_chooser_destroy by reusing it
+  // in a second chooser.
+  PlayChooser *second_chooser = play_chooser_create(&strategy);
+  Game *endgame_game = game_duplicate(base_game);
+  drain_bag(endgame_game);
+  Move follow_up_move;
+  play_chooser_choose_move(second_chooser, endgame_game, &follow_up_move,
+                           error_stack);
+  assert(error_stack_is_empty(error_stack));
+  game_destroy(endgame_game);
+  play_chooser_destroy(second_chooser);
+
+  transposition_table_destroy(shared_tt);
+  error_stack_destroy(error_stack);
+  config_destroy(config);
+}
+
 void test_play_chooser(void) {
   test_game_timer();
   test_play_chooser_clock_budget();
@@ -1461,4 +1546,5 @@ void test_play_chooser(void) {
   test_endgame_initial_window();
   test_peg_challenge_decision();
   test_challenge_stage_combinations();
+  test_shared_endgame_tt_reuse();
 }
