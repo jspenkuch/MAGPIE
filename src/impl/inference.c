@@ -15,6 +15,7 @@
 #include "../ent/alias_method.h"
 #include "../ent/bag.h"
 #include "../ent/board.h"
+#include "../ent/encoded_rack.h"
 #include "../ent/equity.h"
 #include "../ent/game.h"
 #include "../ent/game_history.h"
@@ -56,6 +57,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum {
+  INFERENCE_LOCAL_ITEMS_INITIAL_CAPACITY = 1024,
+  INFERENCE_MAX_SUBTREE_PREFIX = 2,
+};
+
+typedef struct LocalExchangeItem {
+  AliasMethodItem item;
+  EncodedRack exchanged;
+} LocalExchangeItem;
+
+typedef struct InferenceSubtreeUnit {
+  MachineLetter letters[INFERENCE_MAX_SUBTREE_PREFIX];
+  int prefix_len;
+  int start_letter;
+} InferenceSubtreeUnit;
+
 typedef struct Inference {
   // KLV used to evaluate leaves to determine
   // which moves are top equity. This should be
@@ -86,18 +103,36 @@ typedef struct Inference {
   Equity equity_margin;
   Equity temperature;
   bool use_infer_cutoff_optimization;
-  // Every worker walks every possible leave in the same order;
-  // current_rack_index is the position of the walk. A worker evaluates only
-  // the leaves at the claim_size positions from claimed_rack_index, which it
-  // has claimed from shared_next_rack_index, which hands each position to
-  // exactly one worker. A claim of more than one position saves the workers'
-  // contention for the counter when each leave is quick to evaluate.
-  uint64_t current_rack_index;
-  uint64_t claimed_rack_index;
-  uint64_t claim_size;
   int num_threads;
   int print_interval;
   _Atomic uint64_t *shared_next_rack_index;
+  // Disjoint subtree work units for multithreaded walks.
+  const InferenceSubtreeUnit *subtree_units;
+  int num_subtree_units;
+  int tiles_to_infer;
+  _Atomic int *shared_next_unit_index;
+  bool use_subtree_units;
+  // Suffix sums of initial bag_as_rack counts strictly after each letter ml,
+  // used to prune branches that cannot draw tiles_to_infer tiles.
+  int suffix_after[MAX_ALPHABET_SIZE];
+  // Worker-local buffers for lock-free alias method item collection and
+  // parallel sorting before merging into results->alias_method.
+  AliasMethodItem *local_items;
+  uint32_t local_num_items;
+  uint32_t local_capacity;
+  LocalExchangeItem *local_exchange_items;
+  uint32_t local_exchange_capacity;
+  uint64_t local_total_item_count;
+  // Single-pass multi-temperature evaluation state (inactive when
+  // temp_grid_num_temps == 0).
+  const Equity *temp_grid_temperatures;
+  int temp_grid_num_temps;
+  const Rack *temp_grid_truth_leave;
+  double *temp_grid_total_weights;
+  double *temp_grid_truth_weights;
+  // When true, the inference is only populating carry_out for an earlier turn
+  // and does not need to record stats, leave lists, or alias method items.
+  bool carry_only;
   cpthread_t cpthread_id;
   // Rack containing just the unknown leave, which is
   // the tiles on the target's rack unseen to
@@ -148,6 +183,11 @@ struct InferenceCtx {
   int num_workers;
   Inference **worker_inferences;
   _Atomic uint64_t shared_next_rack_index;
+  _Atomic int shared_next_unit_index;
+  InferenceSubtreeUnit *subtree_units;
+  int subtree_units_capacity;
+  double *temp_grid_buffer;
+  size_t temp_grid_buffer_capacity;
   Stat **leave_stats;
   Stat **exchanged_stats;
   Stat **rack_stats;
@@ -172,6 +212,8 @@ void inference_destroy(Inference *inference) {
   if (!inference) {
     return;
   }
+  free(inference->local_items);
+  free(inference->local_exchange_items);
   rack_destroy(inference->current_target_leave);
   rack_destroy(inference->current_target_exchanged);
   rack_destroy(inference->best_exchange_leave);
@@ -323,9 +365,9 @@ static Equity inference_get_leave_value(const Inference *inference,
 // order of its letters.
 static void census_find_best_exchange_leave(
     const Inference *inference, const MachineLetter *letters,
-    const uint8_t *counts, int number_of_letters, int keep_size, int letter_idx,
-    int remaining, uint32_t terms, uint8_t *chosen, uint8_t *best_chosen,
-    Equity *best_value) {
+    const uint8_t *counts, const int *suffix_tiles, int number_of_letters,
+    int keep_size, int letter_idx, int remaining, uint32_t terms,
+    uint8_t *chosen, uint8_t *best_chosen, Equity *best_value) {
   const CensusLattice *lattice = inference->census_lattice;
   if (remaining == 0) {
     const Equity value =
@@ -341,15 +383,18 @@ static void census_find_best_exchange_leave(
     }
     return;
   }
-  if (letter_idx == number_of_letters) {
+  if (letter_idx == number_of_letters || suffix_tiles[letter_idx] < remaining) {
     return;
   }
   const int most =
       counts[letter_idx] < remaining ? counts[letter_idx] : remaining;
-  for (int kept_count = most; kept_count >= 0; kept_count--) {
+  const int least = remaining > suffix_tiles[letter_idx + 1]
+                        ? remaining - suffix_tiles[letter_idx + 1]
+                        : 0;
+  for (int kept_count = most; kept_count >= least; kept_count--) {
     chosen[letter_idx] = (uint8_t)kept_count;
     census_find_best_exchange_leave(
-        inference, letters, counts, number_of_letters, keep_size,
+        inference, letters, counts, suffix_tiles, number_of_letters, keep_size,
         letter_idx + 1, remaining - kept_count,
         terms + census_lattice_rank_term(lattice, letters[letter_idx],
                                          remaining, kept_count),
@@ -383,9 +428,16 @@ static Equity get_best_exchange_equity(const Inference *inference) {
     uint8_t counts[RACK_SIZE + 1];
     const int number_of_letters = census_distinct_letters(
         inference->current_target_leave, inference->ld_size, letters, counts);
+    int suffix_tiles[RACK_SIZE + 1];
+    suffix_tiles[number_of_letters] = 0;
+    for (int letter_idx = number_of_letters - 1; letter_idx >= 0;
+         letter_idx--) {
+      suffix_tiles[letter_idx] =
+          suffix_tiles[letter_idx + 1] + counts[letter_idx];
+    }
     uint8_t chosen[RACK_SIZE];
     uint8_t best_chosen[RACK_SIZE] = {0};
-    census_find_best_exchange_leave(inference, letters, counts,
+    census_find_best_exchange_leave(inference, letters, counts, suffix_tiles,
                                     number_of_letters, keep_size, 0, keep_size,
                                     0, chosen, best_chosen, &best_value);
     rack_reset(inference->best_exchange_leave);
@@ -427,12 +479,43 @@ static Equity get_top_equity_from_census(const Inference *inference,
   const bool add_exchange =
       number_of_tiles_in_bag + rack_get_total_letters(opp_rack) >=
       RACK_SIZE * 2;
-  // The tiles kept, which only the endgame adjustment reads.
-  Rack kept;
-  rack_set_dist_size_and_reset(&kept, inference->ld_size);
   CensusRackSplitter splitter;
   census_rack_splitter_init(&splitter, lattice, letters, counts,
                             number_of_letters);
+  if (number_of_tiles_in_bag > 0 && cutoff == EQUITY_MAX_VALUE) {
+    uint32_t played_indexes[CENSUS_MAX_RACK_SPLITS];
+    uint32_t kept_indexes[CENSUS_MAX_RACK_SPLITS];
+    uint8_t tiles_played[CENSUS_MAX_RACK_SPLITS];
+    const int number_of_splits = census_rack_splitter_next(
+        &splitter, CENSUS_MAX_RACK_SPLITS, played_indexes, kept_indexes,
+        tiles_played, NULL);
+    const Equity *leave_values = inference->census_leave_values;
+    const Equity *play_scores = inference->census_play_scores;
+    Equity best_equity = EQUITY_PASS_VALUE;
+    if (add_exchange) {
+      for (int split_idx = 0; split_idx < number_of_splits; split_idx++) {
+        const Equity leave_value = leave_values[kept_indexes[split_idx]];
+        const Equity play_score = play_scores[played_indexes[split_idx]];
+        const Equity effective_score =
+            play_score != CENSUS_UNPLAYABLE && play_score > 0 ? play_score : 0;
+        const Equity equity = effective_score + leave_value;
+        best_equity = equity > best_equity ? equity : best_equity;
+      }
+    } else {
+      for (int split_idx = 0; split_idx < number_of_splits; split_idx++) {
+        const Equity play_score = play_scores[played_indexes[split_idx]];
+        const Equity equity =
+            play_score + leave_values[kept_indexes[split_idx]];
+        best_equity = play_score != CENSUS_UNPLAYABLE && equity > best_equity
+                          ? equity
+                          : best_equity;
+      }
+    }
+    return best_equity;
+  }
+  // The tiles kept, which only the endgame adjustment reads.
+  Rack kept;
+  rack_set_dist_size_and_reset(&kept, inference->ld_size);
   uint32_t played_indexes[INFERENCE_CENSUS_SPLIT_BATCH];
   uint32_t kept_indexes[INFERENCE_CENSUS_SPLIT_BATCH];
   uint8_t tiles_played[INFERENCE_CENSUS_SPLIT_BATCH];
@@ -478,6 +561,79 @@ static Equity get_top_equity_from_census(const Inference *inference,
   }
 }
 
+static inline uint32_t carry_choose(int total, int taken) {
+  if (taken < 0 || taken > total) {
+    return 0;
+  }
+  if (taken > total - taken) {
+    taken = total - taken;
+  }
+  uint32_t result = 1;
+  for (int step = 1; step <= taken; step++) {
+    result = (result * (uint32_t)(total - taken + step)) / (uint32_t)step;
+  }
+  return result;
+}
+
+typedef struct CarryWalk {
+  const KLV *klv;
+  const InferenceCarrySlot *carry_in;
+  const MachineLetter *letters;
+  const uint8_t *counts;
+  const int *suffix_tiles;
+  int number_of_letters;
+  double sum;
+} CarryWalk;
+
+// Recursively walks every distinct submultiset of remaining tiles from
+// letters[letter_idx..] while stepping incrementally through the KLV DAWG,
+// weighting each distinct submultiset by the product of binomial coefficients
+// over its letter counts.
+static void carry_walk_recursive(CarryWalk *walk, int letter_idx, int remaining,
+                                 uint32_t node_index, uint32_t word_index,
+                                 uint32_t multiplicity) {
+  if (letter_idx >= walk->number_of_letters ||
+      walk->suffix_tiles[letter_idx] < remaining) {
+    return;
+  }
+  const int letter_count = walk->counts[letter_idx];
+  const int max_take = letter_count < remaining ? letter_count : remaining;
+  if (walk->suffix_tiles[letter_idx + 1] >= remaining) {
+    carry_walk_recursive(walk, letter_idx + 1, remaining, node_index,
+                         word_index, multiplicity);
+  }
+  const MachineLetter ml = walk->letters[letter_idx];
+  uint32_t cur_node = node_index;
+  uint32_t cur_word = word_index;
+  for (int take = 1; take <= max_take; take++) {
+    uint32_t matched_word_index = KLV_UNFOUND_INDEX;
+    cur_node = increment_node_to_ml(walk->klv, cur_node, cur_word,
+                                    &matched_word_index, ml);
+    if (cur_node == 0) {
+      break;
+    }
+    const uint32_t next_mult = multiplicity * carry_choose(letter_count, take);
+    const int next_remaining = remaining - take;
+    if (next_remaining == 0) {
+      walk->sum +=
+          (double)next_mult *
+          inference_carry_slot_load(&walk->carry_in[matched_word_index]);
+    } else {
+      uint32_t child_word_index = KLV_UNFOUND_INDEX;
+      cur_node = follow_arc(walk->klv, cur_node, matched_word_index,
+                            &child_word_index);
+      if (cur_node == 0) {
+        break;
+      }
+      cur_word = child_word_index;
+      if (walk->suffix_tiles[letter_idx + 1] >= next_remaining) {
+        carry_walk_recursive(walk, letter_idx + 1, next_remaining, cur_node,
+                             cur_word, next_mult);
+      }
+    }
+  }
+}
+
 // The carry-over weight of the rack being evaluated: the target's table from
 // their last inferred play at the tiles kept then, averaged over every way to
 // choose which of this rack's tiles those were, plus the floor.
@@ -490,37 +646,33 @@ static double inference_get_carry_weight(const Inference *inference) {
       number_of_tiles >= INFERENCE_CARRY_CHOICE_BITS) {
     return 1.0;
   }
-  MachineLetter tiles[RACK_SIZE] = {0};
-  int tile_count = 0;
-  for (int ml = 0; ml < inference->ld_size; ml++) {
-    for (int copy_idx = 0; copy_idx < rack_get_letter(rack, ml); copy_idx++) {
-      tiles[tile_count++] = (MachineLetter)ml;
-    }
+  const uint32_t root_node_index =
+      kwg_get_dawg_root_node_index(klv_get_kwg(inference->klv));
+  if (root_node_index == 0) {
+    return inference->carry_in_floor;
   }
-  Rack kept;
-  double sum = 0;
-  int number_of_choices = 0;
-  // Every choice of tiles_kept of the rack's tiles, as the set bits of
-  // choice, from the lowest such number to the highest (Gosper's hack).
-  const uint32_t choice_limit = (uint32_t)1 << number_of_tiles;
-  uint32_t choice = ((uint32_t)1 << tiles_kept) - 1;
-  while (choice < choice_limit) {
-    rack_set_dist_size_and_reset(&kept, inference->ld_size);
-    for (int tile_idx = 0; tile_idx < number_of_tiles; tile_idx++) {
-      if ((choice >> tile_idx) & 1) {
-        rack_add_letter(&kept, tiles[tile_idx]);
-      }
-    }
-    const uint32_t leave_index = klv_get_word_index(inference->klv, &kept);
-    if (leave_index != KLV_UNFOUND_INDEX) {
-      sum += inference_carry_slot_load(&inference->carry_in[leave_index]);
-    }
-    number_of_choices++;
-    const uint32_t lowest_bit = choice & (~choice + 1);
-    const uint32_t ripple = choice + lowest_bit;
-    choice = (((ripple ^ choice) >> 2) / lowest_bit) | ripple;
+  MachineLetter letters[(RACK_SIZE) + 1];
+  uint8_t counts[(RACK_SIZE) + 1];
+  const int number_of_letters =
+      census_distinct_letters(rack, inference->ld_size, letters, counts);
+  int suffix_tiles[(RACK_SIZE) + 1];
+  suffix_tiles[number_of_letters] = 0;
+  for (int letter_idx = number_of_letters - 1; letter_idx >= 0; letter_idx--) {
+    suffix_tiles[letter_idx] =
+        suffix_tiles[letter_idx + 1] + counts[letter_idx];
   }
-  return sum / number_of_choices + inference->carry_in_floor;
+  CarryWalk walk = {
+      .klv = inference->klv,
+      .carry_in = inference->carry_in,
+      .letters = letters,
+      .counts = counts,
+      .suffix_tiles = suffix_tiles,
+      .number_of_letters = number_of_letters,
+      .sum = 0.0,
+  };
+  carry_walk_recursive(&walk, 0, tiles_kept, root_node_index, 0, 1);
+  const uint32_t number_of_choices = carry_choose(number_of_tiles, tiles_kept);
+  return (walk.sum / (double)number_of_choices) + inference->carry_in_floor;
 }
 
 // The number of ways to draw the tiles kept from the tiles the target's rack
@@ -560,6 +712,53 @@ static void inference_record_carry(const Inference *inference, const Rack *kept,
   }
 }
 
+static inline void inference_append_local_rack(Inference *inference,
+                                               const Rack *rack, int count,
+                                               bool weighted, double weight) {
+  if (inference->local_num_items == inference->local_capacity) {
+    const uint32_t new_capacity =
+        inference->local_capacity == 0
+            ? INFERENCE_LOCAL_ITEMS_INITIAL_CAPACITY
+            : inference->local_capacity * 2;
+    inference->local_items = realloc_or_die(
+        inference->local_items, sizeof(AliasMethodItem) * new_capacity);
+    inference->local_capacity = new_capacity;
+  }
+  AliasMethodItem *item = &inference->local_items[inference->local_num_items++];
+  rack_encode(rack, &item->rack);
+  item->count = (uint32_t)count;
+  if (weighted) {
+    item->probability = weight;
+  }
+  inference->local_total_item_count += (uint64_t)count;
+}
+
+static inline void inference_append_local_exchange(Inference *inference,
+                                                   const Rack *kept,
+                                                   const Rack *exchanged,
+                                                   int count, bool weighted,
+                                                   double weight) {
+  if (inference->local_num_items == inference->local_exchange_capacity) {
+    const uint32_t new_capacity =
+        inference->local_exchange_capacity == 0
+            ? INFERENCE_LOCAL_ITEMS_INITIAL_CAPACITY
+            : inference->local_exchange_capacity * 2;
+    inference->local_exchange_items =
+        realloc_or_die(inference->local_exchange_items,
+                       sizeof(LocalExchangeItem) * new_capacity);
+    inference->local_exchange_capacity = new_capacity;
+  }
+  LocalExchangeItem *entry =
+      &inference->local_exchange_items[inference->local_num_items++];
+  rack_encode(kept, &entry->item.rack);
+  rack_encode(exchanged, &entry->exchanged);
+  entry->item.count = (uint32_t)count;
+  if (weighted) {
+    entry->item.probability = weight;
+  }
+  inference->local_total_item_count += (uint64_t)count;
+}
+
 // A rack is consistent with the target's move when no move beats it by more
 // than the equity margin. For a tile placement the move's equity is its
 // score plus the leave value. For an exchange of N tiles it is the best
@@ -587,15 +786,17 @@ void evaluate_possible_leave(Inference *inference) {
   }
   const Equity target_equity_cutoff =
       observed_equity + inference->equity_margin;
+  const bool is_temp_grid = inference->temp_grid_num_temps > 0;
+  const bool is_softmax = inference->temperature > 0 || is_temp_grid;
   // Empty-bag racks are always admitted, so their posterior needs a full
   // search.
   const bool use_cutoff =
       inference->use_infer_cutoff_optimization &&
-      !(inference->temperature > 0 && rack_is_empty(inference->bag_as_rack));
+      !(is_softmax && rack_is_empty(inference->bag_as_rack));
   // Accepted racks need the best equity above the observed play, even when
   // that equity is below the admission cutoff.
   const Equity anchor_cutoff =
-      inference->temperature > 0 ? observed_equity : target_equity_cutoff;
+      is_softmax ? observed_equity : target_equity_cutoff;
   // Census exhausts every split for an admitted rack, so softmax receives
   // its exact best equity. Rejected racks can stop at the admission cutoff.
   Equity top_equity;
@@ -617,6 +818,54 @@ void evaluate_possible_leave(Inference *inference) {
 
   const uint64_t number_of_draws_for_leave = get_number_of_draws_for_rack(
       inference->bag_as_rack, inference->current_target_leave);
+  if (is_temp_grid) {
+    double loss = fmax(0.0, (double)top_equity - observed_equity);
+    if (inference->loss_model != NULL) {
+      loss = inference_loss_model_get_loss(
+                 inference->loss_model, inference->current_target_leave,
+                 inference->ld_size, loss / (double)EQUITY_RESOLUTION) *
+             (double)EQUITY_RESOLUTION;
+    }
+    double base_weight = (double)number_of_draws_for_leave;
+    if (inference->carry_in != NULL) {
+      base_weight *= inference_get_carry_weight(inference);
+    }
+    const Rack *kept_leave = is_exchange ? inference->best_exchange_leave
+                                         : inference->current_target_leave;
+    const bool is_truth =
+        racks_are_equal(kept_leave, inference->temp_grid_truth_leave);
+    const int num_temps = inference->temp_grid_num_temps;
+    const Equity *temperatures = inference->temp_grid_temperatures;
+    double *total_weights = inference->temp_grid_total_weights;
+    double *truth_weights = inference->temp_grid_truth_weights;
+    if (loss == 0.0) {
+      for (int temp_idx = 0; temp_idx < num_temps; temp_idx++) {
+        total_weights[temp_idx] += base_weight;
+      }
+      if (is_truth) {
+        for (int temp_idx = 0; temp_idx < num_temps; temp_idx++) {
+          truth_weights[temp_idx] += base_weight;
+        }
+      }
+    } else if (is_truth) {
+      for (int temp_idx = 0; temp_idx < num_temps; temp_idx++) {
+        const double weight =
+            temperatures[temp_idx] > 0
+                ? base_weight * exp(-loss / (double)temperatures[temp_idx])
+                : base_weight;
+        total_weights[temp_idx] += weight;
+        truth_weights[temp_idx] += weight;
+      }
+    } else {
+      for (int temp_idx = 0; temp_idx < num_temps; temp_idx++) {
+        total_weights[temp_idx] +=
+            temperatures[temp_idx] > 0
+                ? base_weight * exp(-loss / (double)temperatures[temp_idx])
+                : base_weight;
+      }
+    }
+    return;
+  }
   if (inference->temperature > 0) {
     double loss = fmax(0.0, (double)top_equity - observed_equity);
     // Only a steered inference has a model, so one that is not pays for this
@@ -639,6 +888,9 @@ void evaluate_possible_leave(Inference *inference) {
                              is_exchange ? inference->best_exchange_leave
                                          : inference->current_target_leave,
                              weight);
+    }
+    if (inference->carry_only) {
+      return;
     }
     if (is_exchange) {
       record_valid_leave_weighted(inference->current_target_leave,
@@ -668,20 +920,17 @@ void evaluate_possible_leave(Inference *inference) {
             best_exchange_leave, inference->current_target_exchanged,
             (int)number_of_draws_for_leave, current_leave_value, weight, lrl);
       }
-      alias_method_add_weighted_exchange(
-          inference_results_get_alias_method(inference->results),
-          best_exchange_leave, inference->current_target_exchanged,
-          (int)number_of_draws_for_leave, weight);
+      inference_append_local_exchange(
+          inference, best_exchange_leave, inference->current_target_exchanged,
+          (int)number_of_draws_for_leave, true, weight);
       rack_reset(inference->current_target_exchanged);
     } else {
       record_valid_leave_weighted(inference->current_target_leave,
                                   inference->results, INFERENCE_TYPE_LEAVE,
                                   equity_to_double(current_leave_value),
                                   number_of_draws_for_leave, weight);
-      alias_method_add_weighted_rack(
-          inference_results_get_alias_method(inference->results),
-          inference->current_target_leave, (int)number_of_draws_for_leave,
-          weight);
+      inference_append_local_rack(inference, inference->current_target_leave,
+                                  (int)number_of_draws_for_leave, true, weight);
       LeaveRackList *lrl =
           inference_results_get_leave_rack_list(inference->results);
       if (lrl) {
@@ -719,19 +968,17 @@ void evaluate_possible_leave(Inference *inference) {
           best_exchange_leave, inference->current_target_exchanged,
           (int)number_of_draws_for_leave, current_leave_value, lrl);
     }
-    alias_method_add_exchange(
-        inference_results_get_alias_method(inference->results),
-        best_exchange_leave, inference->current_target_exchanged,
-        (int)number_of_draws_for_leave);
+    inference_append_local_exchange(
+        inference, best_exchange_leave, inference->current_target_exchanged,
+        (int)number_of_draws_for_leave, false, 0.0);
     rack_reset(inference->current_target_exchanged);
   } else {
     record_valid_leave(inference->current_target_leave, inference->results,
                        INFERENCE_TYPE_LEAVE,
                        equity_to_double(current_leave_value),
                        number_of_draws_for_leave);
-    alias_method_add_rack(
-        inference_results_get_alias_method(inference->results),
-        inference->current_target_leave, (int)number_of_draws_for_leave);
+    inference_append_local_rack(inference, inference->current_target_leave,
+                                (int)number_of_draws_for_leave, false, 0.0);
     LeaveRackList *lrl =
         inference_results_get_leave_rack_list(inference->results);
     if (lrl) {
@@ -811,6 +1058,14 @@ void complete_inference_setup(Inference *inference, const InferenceArgs *args) {
   bag_increment_unseen_count(bag, bag_letters_array);
   for (int i = 0; i < MAX_ALPHABET_SIZE; i++) {
     rack_add_letters(inference->bag_as_rack, i, bag_letters_array[i]);
+  }
+  if (inference->ld_size > 0) {
+    inference->suffix_after[inference->ld_size - 1] = 0;
+    for (int ml = inference->ld_size - 2; ml >= 0; ml--) {
+      inference->suffix_after[ml] =
+          inference->suffix_after[ml + 1] +
+          rack_get_letter(inference->bag_as_rack, ml + 1);
+    }
   }
 
   // MoveGen reads only the count of tiles in game->bag (not their identities)
@@ -898,9 +1153,8 @@ static Equity inference_get_equity_margin(const InferenceArgs *args) {
   return int_to_equity(INFERENCE_TEMPERATURES_EQUITY_MARGIN);
 }
 
-Inference *inference_create(const Game *game, const InferenceArgs *args,
-                            const InferenceResults *results) {
-  Inference *inference = malloc_or_die(sizeof(Inference));
+Inference *inference_create(const Game *game, const InferenceArgs *args) {
+  Inference *inference = calloc_or_die(1, sizeof(Inference));
   inference->game = game_duplicate(game);
   clear_equity_adjustments(inference->game);
   inference->move_list = move_list_create(1);
@@ -922,7 +1176,6 @@ Inference *inference_create(const Game *game, const InferenceArgs *args,
       leave_size >= INFERENCE_CUTOFF_MIN_EXCHANGE_LEAVE_SIZE;
   inference->use_infer_cutoff_optimization =
       args->use_inference_cutoff_optimization && !is_small_exchange;
-  inference->current_rack_index = 0;
 
   inference->current_target_leave = rack_create(inference->ld_size);
   inference->current_target_exchanged = rack_create(inference->ld_size);
@@ -931,17 +1184,7 @@ Inference *inference_create(const Game *game, const InferenceArgs *args,
       player_get_rack(game_get_player(inference->game, args->target_index));
   inference->bag_as_rack = rack_create(inference->ld_size);
 
-  inference->census_lattice = NULL;
-  inference->census_play_scores = NULL;
-  inference->census_leave_values = NULL;
-  inference->carry_in = NULL;
-  inference->carry_in_tiles_kept = 0;
-  inference->carry_in_floor = 0;
-  inference->carry_out = NULL;
-  inference->loss_model = NULL;
-  inference->claim_size = 1;
-  inference->results =
-      inference_results_create(inference_results_get_alias_method(results));
+  inference->results = inference_results_create(NULL);
   inference_results_reset(inference->results, inference->leave_list_capacity,
                           inference->ld_size);
 
@@ -955,7 +1198,7 @@ Inference *inference_create(const Game *game, const InferenceArgs *args,
 }
 
 void inference_reset(Inference *inference, const Game *game,
-                     const InferenceArgs *args) {
+                     const InferenceArgs *args, bool reset_worker_results) {
   // Only update fields that will change between
   // inferences that happen in autoplay simming.
   game_copy(inference->game, game);
@@ -976,7 +1219,17 @@ void inference_reset(Inference *inference, const Game *game,
       leave_size >= INFERENCE_CUTOFF_MIN_EXCHANGE_LEAVE_SIZE;
   inference->use_infer_cutoff_optimization =
       args->use_inference_cutoff_optimization && !is_small_exchange;
-  inference->current_rack_index = 0;
+  inference->leave_list_capacity = args->leave_list_capacity;
+  inference->print_interval = args->print_interval;
+
+  inference->local_num_items = 0;
+  inference->local_total_item_count = 0;
+  inference->temp_grid_temperatures = NULL;
+  inference->temp_grid_num_temps = 0;
+  inference->temp_grid_truth_leave = NULL;
+  inference->temp_grid_total_weights = NULL;
+  inference->temp_grid_truth_weights = NULL;
+  inference->carry_only = false;
 
   rack_reset(inference->current_target_leave);
   rack_reset(inference->current_target_exchanged);
@@ -984,8 +1237,10 @@ void inference_reset(Inference *inference, const Game *game,
       game_get_player(inference->game, inference->target_index));
   rack_reset(inference->bag_as_rack);
 
-  inference_results_reset(inference->results, inference->leave_list_capacity,
-                          inference->ld_size);
+  if (reset_worker_results) {
+    inference_results_reset(inference->results, inference->leave_list_capacity,
+                            inference->ld_size);
+  }
 
   // A caller may make a thread control for each inference.
   inference->thread_control = args->thread_control;
@@ -1012,82 +1267,410 @@ void add_inference_results(InferenceResults *inference_results_to_add,
   }
 }
 
-bool should_print_info(const Inference *inference) {
-  return inference->print_interval > 0 && inference->current_rack_index > 0 &&
-         inference->current_rack_index % inference->print_interval == 0;
+static inline int
+local_exchange_compare_unweighted_inline(const LocalExchangeItem *first,
+                                         const LocalExchangeItem *second) {
+  const int item_order =
+      alias_method_compare_items(&first->item, &second->item);
+  if (item_order != 0) {
+    return item_order;
+  }
+  return memcmp(&first->exchanged, &second->exchanged, sizeof(EncodedRack));
 }
 
-// Claims the next claim_size unclaimed positions of the walk. The positions
-// are handed out in increasing order, so the claim is never behind the
-// claiming worker.
-static void claim_next_racks(Inference *inference) {
-  inference->claimed_rack_index =
-      atomic_fetch_add_explicit(inference->shared_next_rack_index,
-                                inference->claim_size, memory_order_relaxed);
+static inline int
+local_exchange_compare_weighted_inline(const LocalExchangeItem *first,
+                                       const LocalExchangeItem *second) {
+  const int item_order =
+      alias_method_compare_weighted_items(&first->item, &second->item);
+  if (item_order != 0) {
+    return item_order;
+  }
+  return memcmp(&first->exchanged, &second->exchanged, sizeof(EncodedRack));
 }
 
-void iterate_through_all_possible_leaves(Inference *inference,
-                                         int tiles_to_infer, int start_letter) {
+static int local_exchange_compare_unweighted(const void *first,
+                                             const void *second) {
+  return local_exchange_compare_unweighted_inline(
+      (const LocalExchangeItem *)first, (const LocalExchangeItem *)second);
+}
+
+static int local_exchange_compare_weighted(const void *first,
+                                           const void *second) {
+  return local_exchange_compare_weighted_inline(
+      (const LocalExchangeItem *)first, (const LocalExchangeItem *)second);
+}
+
+static void iterate_subtree_leaves(Inference *inference, int tiles_to_infer,
+                                   int start_letter) {
   if (thread_control_get_status(inference->thread_control) ==
           THREAD_CONTROL_STATUS_USER_INTERRUPT ||
       gen_movegen_budget_spent()) {
     return;
   }
   if (tiles_to_infer == 0) {
-    if (inference->current_rack_index >= inference->claimed_rack_index) {
-      evaluate_possible_leave(inference);
-      if (should_print_info(inference)) {
-        print_ucgi_inference_current_rack(inference->current_rack_index,
-                                          inference->thread_control);
-      }
-      if (inference->current_rack_index + 1 ==
-          inference->claimed_rack_index + inference->claim_size) {
-        claim_next_racks(inference);
+    evaluate_possible_leave(inference);
+    if (inference->print_interval > 0) {
+      const uint64_t rack_idx = atomic_fetch_add_explicit(
+          inference->shared_next_rack_index, 1, memory_order_relaxed);
+      if (rack_idx > 0 && rack_idx % (uint64_t)inference->print_interval == 0) {
+        print_ucgi_inference_current_rack(rack_idx, inference->thread_control);
       }
     }
-    inference->current_rack_index++;
     return;
   }
   for (int letter = start_letter; letter < inference->ld_size; letter++) {
-    if (rack_get_letter(inference->bag_as_rack, letter) > 0) {
-      increment_letter_for_inference(inference, letter);
-      iterate_through_all_possible_leaves(inference, tiles_to_infer - 1,
-                                          letter);
-      decrement_letter_for_inference(inference, letter);
+    const int count = rack_get_letter(inference->bag_as_rack, letter);
+    if (count <= 0) {
+      continue;
     }
+    if (count + inference->suffix_after[letter] < tiles_to_infer) {
+      break;
+    }
+    increment_letter_for_inference(inference, (MachineLetter)letter);
+    iterate_subtree_leaves(inference, tiles_to_infer - 1, letter);
+    decrement_letter_for_inference(inference, (MachineLetter)letter);
   }
 }
 
-void *infer_worker(void *uncasted_inference) {
+static void infer_worker_sort_local(const Inference *inference) {
+  if (inference->temp_grid_num_temps > 0 || inference->local_num_items <= 1) {
+    return;
+  }
+  const bool use_weights = inference->temperature > 0;
+  if (inference->target_number_of_tiles_exchanged > 0) {
+    qsort(inference->local_exchange_items, inference->local_num_items,
+          sizeof(LocalExchangeItem),
+          use_weights ? local_exchange_compare_weighted
+                      : local_exchange_compare_unweighted);
+  } else {
+    qsort(inference->local_items, inference->local_num_items,
+          sizeof(AliasMethodItem),
+          use_weights ? alias_method_compare_weighted_items
+                      : alias_method_compare_items);
+  }
+}
+
+static void *infer_worker(void *uncasted_inference) {
   Inference *inference = (Inference *)uncasted_inference;
-  (void)gen_set_movegen_budget(inference->movegen_budget);
-  claim_next_racks(inference);
-  iterate_through_all_possible_leaves(
-      inference,
-      (RACK_SIZE)-rack_get_total_letters(inference->current_target_rack),
-      BLANK_MACHINE_LETTER);
-  (void)gen_set_movegen_budget(NULL);
+  MovegenBudget *previous_budget =
+      gen_set_movegen_budget(inference->movegen_budget);
+  if (inference->use_subtree_units) {
+    while (true) {
+      if (thread_control_get_status(inference->thread_control) ==
+              THREAD_CONTROL_STATUS_USER_INTERRUPT ||
+          gen_movegen_budget_spent()) {
+        break;
+      }
+      const int unit_idx = atomic_fetch_add_explicit(
+          inference->shared_next_unit_index, 1, memory_order_relaxed);
+      if (unit_idx >= inference->num_subtree_units) {
+        break;
+      }
+      const InferenceSubtreeUnit *unit = &inference->subtree_units[unit_idx];
+      for (int prefix_idx = 0; prefix_idx < unit->prefix_len; prefix_idx++) {
+        increment_letter_for_inference(inference, unit->letters[prefix_idx]);
+      }
+      iterate_subtree_leaves(inference,
+                             inference->tiles_to_infer - unit->prefix_len,
+                             unit->start_letter);
+      for (int prefix_idx = unit->prefix_len - 1; prefix_idx >= 0;
+           prefix_idx--) {
+        decrement_letter_for_inference(inference, unit->letters[prefix_idx]);
+      }
+    }
+  } else {
+    iterate_subtree_leaves(inference, inference->tiles_to_infer,
+                           BLANK_MACHINE_LETTER);
+  }
+  infer_worker_sort_local(inference);
+  (void)gen_set_movegen_budget(previous_budget);
   return NULL;
 }
 
-void set_shared_variables_for_inference(
-    Inference *inference, _Atomic uint64_t *shared_next_rack_index) {
+static void set_shared_variables_for_inference(
+    Inference *inference, _Atomic uint64_t *shared_next_rack_index,
+    _Atomic int *shared_next_unit_index) {
   inference->shared_next_rack_index = shared_next_rack_index;
+  inference->shared_next_unit_index = shared_next_unit_index;
 }
 
-void infer_manager(InferenceCtx *ctx, InferenceResults *results) {
+static int infer_prepare_subtree_units(InferenceCtx *ctx, int tiles_to_infer) {
+  const Inference *first = ctx->worker_inferences[0];
+  const int ld_size = first->ld_size;
+  const Rack *bag = first->bag_as_rack;
+  const int max_units =
+      tiles_to_infer >= 3 ? (ld_size * (ld_size + 1)) / 2 : ld_size + 1;
+  if (max_units > ctx->subtree_units_capacity) {
+    ctx->subtree_units_capacity = max_units > 0 ? max_units : 1;
+    ctx->subtree_units = realloc_or_die(
+        ctx->subtree_units,
+        sizeof(InferenceSubtreeUnit) * (size_t)ctx->subtree_units_capacity);
+  }
+  int num_units = 0;
+  if (tiles_to_infer <= 0) {
+    ctx->subtree_units[num_units++] = (InferenceSubtreeUnit){
+        .letters = {0, 0},
+        .prefix_len = 0,
+        .start_letter = BLANK_MACHINE_LETTER,
+    };
+  } else if (tiles_to_infer <= 2) {
+    for (int ml0 = BLANK_MACHINE_LETTER; ml0 < ld_size; ml0++) {
+      const int count0 = rack_get_letter(bag, ml0);
+      if (count0 <= 0) {
+        continue;
+      }
+      if (count0 + first->suffix_after[ml0] < tiles_to_infer) {
+        break;
+      }
+      ctx->subtree_units[num_units++] = (InferenceSubtreeUnit){
+          .letters = {(MachineLetter)ml0, 0},
+          .prefix_len = 1,
+          .start_letter = ml0,
+      };
+    }
+  } else {
+    for (int ml0 = BLANK_MACHINE_LETTER; ml0 < ld_size; ml0++) {
+      const int count0 = rack_get_letter(bag, ml0);
+      if (count0 <= 0) {
+        continue;
+      }
+      if (count0 + first->suffix_after[ml0] < tiles_to_infer) {
+        break;
+      }
+      for (int ml1 = ml0; ml1 < ld_size; ml1++) {
+        const int count1 = ml1 == ml0 ? count0 - 1 : rack_get_letter(bag, ml1);
+        if (count1 <= 0) {
+          continue;
+        }
+        if (count1 + first->suffix_after[ml1] < tiles_to_infer - 1) {
+          break;
+        }
+        ctx->subtree_units[num_units++] = (InferenceSubtreeUnit){
+            .letters = {(MachineLetter)ml0, (MachineLetter)ml1},
+            .prefix_len = 2,
+            .start_letter = ml1,
+        };
+      }
+    }
+  }
+  return num_units;
+}
+
+static void infer_run_workers(InferenceCtx *ctx) {
+  const Inference *first = ctx->worker_inferences[0];
+  const int tiles_to_infer =
+      (RACK_SIZE)-rack_get_total_letters(first->current_target_rack);
+  const bool use_subtree_units = ctx->num_workers > 1;
+  int num_units = 0;
+  if (use_subtree_units) {
+    num_units = infer_prepare_subtree_units(ctx, tiles_to_infer);
+    atomic_store_explicit(&ctx->shared_next_unit_index, 0,
+                          memory_order_relaxed);
+  }
+  MovegenBudget *budget = gen_get_movegen_budget();
   for (int thread_index = 0; thread_index < ctx->num_workers; thread_index++) {
-    ctx->worker_inferences[thread_index]->movegen_budget =
-        gen_get_movegen_budget();
+    Inference *worker = ctx->worker_inferences[thread_index];
+    worker->movegen_budget = budget;
+    worker->tiles_to_infer = tiles_to_infer;
+    worker->use_subtree_units = use_subtree_units;
+    worker->subtree_units = use_subtree_units ? ctx->subtree_units : NULL;
+    worker->num_subtree_units = num_units;
+  }
+  for (int thread_index = 1; thread_index < ctx->num_workers; thread_index++) {
     cpthread_create(&ctx->worker_inferences[thread_index]->cpthread_id,
                     infer_worker, ctx->worker_inferences[thread_index]);
   }
+  infer_worker(ctx->worker_inferences[0]);
+  for (int thread_index = 1; thread_index < ctx->num_workers; thread_index++) {
+    cpthread_join(ctx->worker_inferences[thread_index]->cpthread_id);
+  }
+}
+
+typedef struct MergeHeapEntry {
+  int worker_index;
+  uint32_t item_index;
+} MergeHeapEntry;
+
+static inline int infer_compare_rack_entries(const InferenceCtx *ctx,
+                                             const MergeHeapEntry *first,
+                                             const MergeHeapEntry *second,
+                                             bool use_weights) {
+  const AliasMethodItem *item_a =
+      &ctx->worker_inferences[first->worker_index]
+           ->local_items[first->item_index];
+  const AliasMethodItem *item_b =
+      &ctx->worker_inferences[second->worker_index]
+           ->local_items[second->item_index];
+  if (use_weights) {
+    return alias_method_compare_weighted_items(item_a, item_b);
+  }
+  return alias_method_compare_items(item_a, item_b);
+}
+
+static inline int infer_compare_exchange_entries(const InferenceCtx *ctx,
+                                                 const MergeHeapEntry *first,
+                                                 const MergeHeapEntry *second,
+                                                 bool use_weights) {
+  const LocalExchangeItem *entry_a =
+      &ctx->worker_inferences[first->worker_index]
+           ->local_exchange_items[first->item_index];
+  const LocalExchangeItem *entry_b =
+      &ctx->worker_inferences[second->worker_index]
+           ->local_exchange_items[second->item_index];
+  if (use_weights) {
+    return local_exchange_compare_weighted_inline(entry_a, entry_b);
+  }
+  return local_exchange_compare_unweighted_inline(entry_a, entry_b);
+}
+
+static void infer_merge_heap_sift_down(const InferenceCtx *ctx,
+                                       MergeHeapEntry *heap, int heap_size,
+                                       int start_idx, bool is_exchange,
+                                       bool use_weights) {
+  int parent_idx = start_idx;
+  while (true) {
+    const int left_idx = (parent_idx * 2) + 1;
+    if (left_idx >= heap_size) {
+      break;
+    }
+    int smallest_idx = left_idx;
+    const int right_idx = left_idx + 1;
+    if (right_idx < heap_size) {
+      const int cmp =
+          is_exchange
+              ? infer_compare_exchange_entries(ctx, &heap[right_idx],
+                                               &heap[left_idx], use_weights)
+              : infer_compare_rack_entries(ctx, &heap[right_idx],
+                                           &heap[left_idx], use_weights);
+      if (cmp < 0) {
+        smallest_idx = right_idx;
+      }
+    }
+    const int parent_cmp =
+        is_exchange
+            ? infer_compare_exchange_entries(ctx, &heap[smallest_idx],
+                                             &heap[parent_idx], use_weights)
+            : infer_compare_rack_entries(ctx, &heap[smallest_idx],
+                                         &heap[parent_idx], use_weights);
+    if (parent_cmp >= 0) {
+      break;
+    }
+    const MergeHeapEntry temp = heap[parent_idx];
+    heap[parent_idx] = heap[smallest_idx];
+    heap[smallest_idx] = temp;
+    parent_idx = smallest_idx;
+  }
+}
+
+static void infer_merge_alias_method(const InferenceCtx *ctx, AliasMethod *am) {
+  if (am == NULL) {
+    return;
+  }
+  uint32_t total_new_items = 0;
+  uint64_t total_new_count = 0;
+  int num_active = 0;
+  int single_active_worker = -1;
+  for (int thread_index = 0; thread_index < ctx->num_workers; thread_index++) {
+    const Inference *worker = ctx->worker_inferences[thread_index];
+    if (worker->local_num_items > 0) {
+      total_new_items += worker->local_num_items;
+      total_new_count += worker->local_total_item_count;
+      single_active_worker = thread_index;
+      num_active++;
+    }
+  }
+  if (total_new_items == 0) {
+    return;
+  }
+  const Inference *first = ctx->worker_inferences[0];
+  const bool is_exchange = first->target_number_of_tiles_exchanged > 0;
+  const bool use_weights = first->temperature > 0;
+  const uint32_t base_offset = am->num_items;
+  const bool can_mark_sorted = base_offset == 0;
+  alias_method_ensure_capacity(am, base_offset + total_new_items, is_exchange);
+  am->num_items = base_offset + total_new_items;
+  am->total_item_count += total_new_count;
+  if (use_weights) {
+    am->use_weights = true;
+  }
+  if (is_exchange) {
+    am->has_exchanged_racks = true;
+  }
+
+  if (num_active == 1) {
+    const Inference *worker = ctx->worker_inferences[single_active_worker];
+    if (!is_exchange) {
+      memcpy(&am->items[base_offset], worker->local_items,
+             sizeof(AliasMethodItem) * worker->local_num_items);
+    } else {
+      for (uint32_t item_idx = 0; item_idx < worker->local_num_items;
+           item_idx++) {
+        const uint32_t dest_idx = base_offset + item_idx;
+        am->items[dest_idx] = worker->local_exchange_items[item_idx].item;
+        am->exchanged_racks[dest_idx] =
+            worker->local_exchange_items[item_idx].exchanged;
+        if (!can_mark_sorted) {
+          am->items[dest_idx].alias = dest_idx;
+        }
+      }
+    }
+  } else {
+    MergeHeapEntry *heap =
+        malloc_or_die(sizeof(MergeHeapEntry) * (size_t)num_active);
+    int heap_size = 0;
+    for (int thread_index = 0; thread_index < ctx->num_workers;
+         thread_index++) {
+      if (ctx->worker_inferences[thread_index]->local_num_items > 0) {
+        heap[heap_size++] =
+            (MergeHeapEntry){.worker_index = thread_index, .item_index = 0};
+      }
+    }
+    for (int start_idx = (heap_size / 2) - 1; start_idx >= 0; start_idx--) {
+      infer_merge_heap_sift_down(ctx, heap, heap_size, start_idx, is_exchange,
+                                 use_weights);
+    }
+    uint32_t dest_idx = base_offset;
+    while (heap_size > 0) {
+      const MergeHeapEntry top = heap[0];
+      const Inference *worker = ctx->worker_inferences[top.worker_index];
+      if (!is_exchange) {
+        am->items[dest_idx] = worker->local_items[top.item_index];
+      } else {
+        am->items[dest_idx] =
+            worker->local_exchange_items[top.item_index].item;
+        am->exchanged_racks[dest_idx] =
+            worker->local_exchange_items[top.item_index].exchanged;
+        if (!can_mark_sorted) {
+          am->items[dest_idx].alias = dest_idx;
+        }
+      }
+      dest_idx++;
+      if (top.item_index + 1 < worker->local_num_items) {
+        heap[0].item_index = top.item_index + 1;
+        infer_merge_heap_sift_down(ctx, heap, heap_size, 0, is_exchange,
+                                   use_weights);
+      } else {
+        heap_size--;
+        if (heap_size > 0) {
+          heap[0] = heap[heap_size];
+          infer_merge_heap_sift_down(ctx, heap, heap_size, 0, is_exchange,
+                                     use_weights);
+        }
+      }
+    }
+    free(heap);
+  }
+  am->already_sorted = can_mark_sorted;
+}
+
+void infer_manager(InferenceCtx *ctx, InferenceResults *results) {
+  infer_run_workers(ctx);
 
   const bool tiles_were_exchanged =
       ctx->worker_inferences[0]->target_number_of_tiles_exchanged > 0;
 
   for (int thread_index = 0; thread_index < ctx->num_workers; thread_index++) {
-    cpthread_join(ctx->worker_inferences[thread_index]->cpthread_id);
     InferenceResults *worker_results =
         ctx->worker_inferences[thread_index]->results;
     add_inference_results(worker_results, results);
@@ -1112,6 +1695,7 @@ void infer_manager(InferenceCtx *ctx, InferenceResults *results) {
         ctx->rack_stats, ctx->num_workers,
         inference_results_get_equity_values(results, INFERENCE_TYPE_RACK));
   }
+  infer_merge_alias_method(ctx, inference_results_get_alias_method(results));
 }
 
 void verify_inference_args(const InferenceArgs *args, const Game *game_dup,
@@ -1341,17 +1925,22 @@ void inference_ctx_set_game(InferenceCtx *ctx, const Game *game) {
 void inference_ctx_set_inferences(InferenceCtx *ctx, const InferenceArgs *args,
                                   InferenceResults *results) {
   atomic_store_explicit(&ctx->shared_next_rack_index, 0, memory_order_relaxed);
-  inference_results_reset(results, args->leave_list_capacity,
-                          ld_get_size(game_get_ld(args->game)));
+  const bool reset_worker_results = results != NULL;
+  if (results != NULL) {
+    inference_results_reset(results, args->leave_list_capacity,
+                            ld_get_size(game_get_ld(args->game)));
+  }
   if (ctx->worker_inferences[0]) {
-    for (int i = 0; i < ctx->num_workers; i++) {
-      inference_reset(ctx->worker_inferences[i], ctx->game, args);
+    for (int worker_idx = 0; worker_idx < ctx->num_workers; worker_idx++) {
+      inference_reset(ctx->worker_inferences[worker_idx], ctx->game, args,
+                      reset_worker_results);
     }
   } else {
-    for (int i = 0; i < ctx->num_workers; i++) {
-      ctx->worker_inferences[i] = inference_create(ctx->game, args, results);
-      set_shared_variables_for_inference(ctx->worker_inferences[i],
-                                         &ctx->shared_next_rack_index);
+    for (int worker_idx = 0; worker_idx < ctx->num_workers; worker_idx++) {
+      ctx->worker_inferences[worker_idx] = inference_create(ctx->game, args);
+      set_shared_variables_for_inference(ctx->worker_inferences[worker_idx],
+                                         &ctx->shared_next_rack_index,
+                                         &ctx->shared_next_unit_index);
     }
     ctx->leave_stats = malloc_or_die((sizeof(Stat *)) * (ctx->num_workers));
     ctx->exchanged_stats = malloc_or_die((sizeof(Stat *)) * (ctx->num_workers));
@@ -1517,7 +2106,6 @@ static void inference_ctx_set_census_play_scores(InferenceCtx *ctx,
     inference->census_play_scores = use_census ? ctx->census_play_scores : NULL;
     inference->census_leave_values =
         use_census ? ctx->census_leave_values : NULL;
-    inference->claim_size = use_census ? INFERENCE_CENSUS_CLAIM_SIZE : 1;
   }
 }
 
@@ -1527,9 +2115,11 @@ void inference_ctx_destroy(InferenceCtx *ctx) {
   }
   game_destroy(ctx->game);
   inference_ctx_free_census(ctx);
+  free(ctx->subtree_units);
+  free(ctx->temp_grid_buffer);
   free(ctx->loss_model);
-  for (int i = 0; i < ctx->num_workers; i++) {
-    inference_destroy(ctx->worker_inferences[i]);
+  for (int worker_idx = 0; worker_idx < ctx->num_workers; worker_idx++) {
+    inference_destroy(ctx->worker_inferences[worker_idx]);
   }
   free(ctx->worker_inferences);
   free(ctx->leave_stats);
@@ -1681,17 +2271,35 @@ static void inference_ctx_set_loss_model(InferenceCtx *ctx,
   }
 }
 
+static void infer_position_internal(const InferenceArgs *args,
+                                    InferenceCtx *ctx,
+                                    InferenceResults *results,
+                                    uint64_t carry_key, bool carry_only) {
+  inference_ctx_set_inferences(ctx, args, results);
+  inference_ctx_set_carry(ctx, args);
+  if (carry_only && ctx->worker_inferences[0]->carry_out == NULL) {
+    inference_ctx_finish_carry(ctx, args, carry_key);
+    return;
+  }
+  inference_ctx_set_census_play_scores(ctx, args);
+  inference_ctx_set_loss_model(ctx, args);
+  for (int thread_index = 0; thread_index < ctx->num_workers; thread_index++) {
+    ctx->worker_inferences[thread_index]->carry_only = carry_only;
+  }
+  if (carry_only) {
+    infer_run_workers(ctx);
+  } else {
+    infer_manager(ctx, results);
+  }
+  inference_ctx_finish_carry(ctx, args, carry_key);
+}
+
 // Runs the inference the args describe on the context's game, which is the
 // position before the target's move. carry_key names that move for the
 // carry-over, or is 0.
 static void infer_position(const InferenceArgs *args, InferenceCtx *ctx,
                            InferenceResults *results, uint64_t carry_key) {
-  inference_ctx_set_inferences(ctx, args, results);
-  inference_ctx_set_census_play_scores(ctx, args);
-  inference_ctx_set_carry(ctx, args);
-  inference_ctx_set_loss_model(ctx, args);
-  infer_manager(ctx, results);
-  inference_ctx_finish_carry(ctx, args, carry_key);
+  infer_position_internal(args, ctx, results, carry_key, false);
 }
 
 // Names the play of the game history's event at event_index for the
@@ -1885,7 +2493,7 @@ static bool infer_event_for_carry(const InferenceArgs *args, InferenceCtx *ctx,
     can_infer = error_stack_is_empty(event_error_stack);
   }
   if (can_infer) {
-    infer_position(&event_args, ctx, results, carry_key);
+    infer_position_internal(&event_args, ctx, results, carry_key, true);
   } else {
     // A play that cannot be inferred says nothing about the tiles kept.
     inference_carry_break_at_key(args->carry, target_index, carry_key);
@@ -2042,4 +2650,79 @@ void infer_without_ctx(InferenceArgs *args, InferenceResults *results,
   InferenceCtx *ctx = NULL;
   infer(args, &ctx, results, error_stack);
   inference_ctx_destroy(ctx);
+}
+
+void infer_evaluate_temperature_grid(InferenceArgs *args, InferenceCtx **ctx,
+                                     const Equity *temperatures, int num_temps,
+                                     const Rack *truth_leave,
+                                     double *out_probabilities,
+                                     ErrorStack *error_stack) {
+  assert(ctx);
+  for (int temp_idx = 0; temp_idx < num_temps; temp_idx++) {
+    out_probabilities[temp_idx] = 0.0;
+  }
+  if (num_temps <= 0) {
+    return;
+  }
+  if (*ctx == NULL) {
+    *ctx = inference_ctx_create(args->num_threads);
+  }
+  InferenceCtx *initialized_ctx = *ctx;
+  inference_ctx_set_game(initialized_ctx, args->game);
+  if (args->use_game_history) {
+    populate_inference_args_with_game_history(args, initialized_ctx->game,
+                                              error_stack);
+    if (!error_stack_is_empty(error_stack)) {
+      return;
+    }
+  }
+  if (rack_get_total_letters(args->target_played_tiles) == 0 &&
+      args->target_num_exch == 0) {
+    return;
+  }
+  verify_inference_args(args, initialized_ctx->game, error_stack);
+  if (!error_stack_is_empty(error_stack)) {
+    return;
+  }
+
+  inference_ctx_set_inferences(initialized_ctx, args, NULL);
+  inference_ctx_set_census_play_scores(initialized_ctx, args);
+  inference_ctx_set_carry(initialized_ctx, args);
+  inference_ctx_set_loss_model(initialized_ctx, args);
+
+  const size_t doubles_needed =
+      (size_t)initialized_ctx->num_workers * (size_t)num_temps * 2U;
+  if (doubles_needed > initialized_ctx->temp_grid_buffer_capacity) {
+    initialized_ctx->temp_grid_buffer_capacity = doubles_needed;
+    initialized_ctx->temp_grid_buffer = realloc_or_die(
+        initialized_ctx->temp_grid_buffer, sizeof(double) * doubles_needed);
+  }
+  memset(initialized_ctx->temp_grid_buffer, 0, sizeof(double) * doubles_needed);
+  for (int thread_index = 0; thread_index < initialized_ctx->num_workers;
+       thread_index++) {
+    Inference *worker = initialized_ctx->worker_inferences[thread_index];
+    double *worker_buf = initialized_ctx->temp_grid_buffer +
+                         ((size_t)thread_index * (size_t)num_temps * 2U);
+    worker->temp_grid_temperatures = temperatures;
+    worker->temp_grid_num_temps = num_temps;
+    worker->temp_grid_truth_leave = truth_leave;
+    worker->temp_grid_total_weights = worker_buf;
+    worker->temp_grid_truth_weights = worker_buf + num_temps;
+  }
+
+  infer_run_workers(initialized_ctx);
+
+  for (int temp_idx = 0; temp_idx < num_temps; temp_idx++) {
+    double total_weight = 0.0;
+    double truth_weight = 0.0;
+    for (int thread_index = 0; thread_index < initialized_ctx->num_workers;
+         thread_index++) {
+      const Inference *worker =
+          initialized_ctx->worker_inferences[thread_index];
+      total_weight += worker->temp_grid_total_weights[temp_idx];
+      truth_weight += worker->temp_grid_truth_weights[temp_idx];
+    }
+    out_probabilities[temp_idx] =
+        total_weight > 0.0 ? truth_weight / total_weight : 0.0;
+  }
 }

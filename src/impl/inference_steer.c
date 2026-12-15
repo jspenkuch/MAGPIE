@@ -3,6 +3,7 @@
 #include "../compat/cpthread.h"
 #include "../compat/cpthread_defs.h"
 #include "../compat/ctime.h"
+#include "../compat/memory_info.h"
 #include "../def/board_defs.h"
 #include "../def/equity_defs.h"
 #include "../def/game_history_defs.h"
@@ -11,6 +12,9 @@
 #include "../def/move_defs.h"
 #include "../def/rack_defs.h"
 #include "../def/thread_control_defs.h"
+#include "../ent/bag.h"
+#include "../ent/best_move_carry.h"
+#include "../ent/cross_set_cache.h"
 #include "../ent/equity.h"
 #include "../ent/game.h"
 #include "../ent/inference_loss_model.h"
@@ -26,6 +30,7 @@
 #include "move_gen_base.h"
 #include "rack_draw.h"
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -36,6 +41,15 @@ enum {
   // The most terms a rack's row of the regression has: the intercept, the
   // static loss, a count for each distinct tile kept, and each pair of them.
   STEER_MAX_ROW_TERMS = 2 + (RACK_SIZE) + ((RACK_SIZE) * (RACK_SIZE)),
+  // Per-worker BestMoveCarry buckets (power of two, capped at
+  // SIM_BEST_MOVE_CARRY_BUCKETS so Emscripten stays within 128 buckets).
+  STEER_PLY0_CARRY_BUCKETS =
+      SIM_BEST_MOVE_CARRY_BUCKETS < 256 ? SIM_BEST_MOVE_CARRY_BUCKETS : 256,
+  STEER_PLY1_CARRY_BUCKETS =
+      SIM_BEST_MOVE_CARRY_BUCKETS < 128 ? SIM_BEST_MOVE_CARRY_BUCKETS : 128,
+  // Real-bag threshold at or below which ply-1 target racks recur often enough
+  // for ply1_carry to pay off.
+  STEER_PLY1_CARRY_MAX_BAG = 25,
 };
 
 // A sampled rack: the tiles it kept, and the play's loss against it by
@@ -58,10 +72,8 @@ typedef struct SteerWorker {
   const Game *base_game;
   // The tiles every sampled rack holds.
   const Rack *target_fixed_tiles;
-  // The racks this worker samples, from first_rack_index up to but not
-  // including end_rack_index, of the shared array.
-  int first_rack_index;
-  int end_rack_index;
+  // The next rack index to claim dynamically across workers.
+  _Atomic int *next_rack_index;
   SteerRack *racks;
   MovegenBudget *movegen_budget;
   cpthread_t cpthread_id;
@@ -155,13 +167,15 @@ static double steer_get_rollout_value(const Game *game, int target_index) {
 static void steer_sample_rack(const SteerWorker *worker, int rack_index,
                               Game *rack_game, Game *rollout_game,
                               MoveList *ranked_moves, MoveList *best_move,
-                              Move *plays) {
+                              Move *plays, BestMoveCarry *ply0_carry,
+                              BestMoveCarry *ply1_carry) {
   const InferenceSteerArgs *args = worker->args;
   const int target_index = args->target_index;
   SteerRack *rack = &worker->racks[rack_index];
   rack->was_sampled = false;
   rack->is_usable = false;
-  game_copy(rack_game, worker->base_game);
+  bag_copy(game_get_bag(rack_game), game_get_bag(worker->base_game));
+  rack_reset(player_get_rack(game_get_player(rack_game, target_index)));
   game_seed(rack_game, args->seed + ((uint64_t)rack_index * UINT64_C(1000003)));
   set_random_rack(rack_game, target_index, worker->target_fixed_tiles);
   rack_copy(&rack->leave,
@@ -217,12 +231,25 @@ static void steer_sample_rack(const SteerWorker *worker, int rack_index,
     number_of_plays++;
   }
   double total_values[INFERENCE_STEER_MAX_PLAYS] = {0};
+  const int rack_real_bag_size = game_get_real_bag_size(rack_game);
+  BestMoveCarry *active_ply1_carry =
+      rack_real_bag_size <= STEER_PLY1_CARRY_MAX_BAG ? ply1_carry : NULL;
+  game_copy(rollout_game, rack_game);
+  // Keep rollout_idx outer and play_idx inner so all plays of a rollout share
+  // the exact same ply-0 opponent rack back-to-back: MoveGen's subrack_cache
+  // and ply0_carry's single active bucket stay L1-hot across plays 0..K-1,
+  // while rollout_board_undo restores the board with zero board copies.
   for (int rollout_idx = 0; rollout_idx < args->num_rollouts; rollout_idx++) {
     if (steer_was_stopped(args) || steer_time_is_up(worker)) {
       return;
     }
     for (int play_idx = 0; play_idx < number_of_plays; play_idx++) {
-      game_copy(rollout_game, rack_game);
+      if (steer_was_stopped(args) || steer_time_is_up(worker)) {
+        return;
+      }
+      game_set_backup_mode(rollout_game, BACKUP_MODE_SIMULATION);
+      game_backup(rollout_game);
+      game_set_backup_mode(rollout_game, BACKUP_MODE_OFF);
       // Every play gets the same draws. The target does not know the other
       // player's rack, so it is drawn again.
       game_seed(rollout_game,
@@ -232,11 +259,20 @@ static void steer_sample_rack(const SteerWorker *worker, int rack_index,
       play_move(&plays[play_idx], rollout_game, NULL);
       for (int ply = 0; ply < INFERENCE_STEER_PLIES && !game_over(rollout_game);
            ply++) {
-        play_move(get_top_equity_move(rollout_game, best_move), rollout_game,
-                  NULL);
+        BestMoveCarry *carry = ply == 0 ? ply0_carry : active_ply1_carry;
+        const Move *reply =
+            carry != NULL ? get_top_equity_move_with_carry(rollout_game,
+                                                           best_move, carry)
+                          : get_top_equity_move(rollout_game, best_move);
+        if (ply == INFERENCE_STEER_PLIES - 1) {
+          play_move_no_cross_set_update(reply, rollout_game, NULL);
+        } else {
+          play_move(reply, rollout_game, NULL);
+        }
       }
       total_values[play_idx] +=
           steer_get_rollout_value(rollout_game, target_index);
+      game_unplay_last_move(rollout_game);
     }
   }
   double top_total_value = total_values[0];
@@ -252,29 +288,56 @@ static void steer_sample_rack(const SteerWorker *worker, int rack_index,
   rack->is_usable = true;
 }
 
+static bool steer_player_can_carry_lanes(const Game *game, int player_index) {
+  const Player *player = game_get_player(game, player_index);
+  const bool pat_active =
+      player_get_pat(player) != NULL && !player_get_pat_disabled(player);
+  return !pat_active && player_get_pool_shift_table(player) == NULL;
+}
+
 static void *steer_worker(void *uncasted_worker) {
   const SteerWorker *worker = (const SteerWorker *)uncasted_worker;
-  (void)gen_set_movegen_budget(worker->movegen_budget);
+  MovegenBudget *previous_budget =
+      gen_set_movegen_budget(worker->movegen_budget);
   Game *rack_game = game_duplicate(worker->base_game);
   Game *rollout_game = game_duplicate(worker->base_game);
+  game_enable_rollout_board_undo(rollout_game);
+  CrossSetCache *cross_set_cache =
+      cross_set_cache_create(CROSS_SET_CACHE_INDEX_BITS);
+  cross_set_cache_set_salt(cross_set_cache, 1);
+  game_set_cross_set_cache(rollout_game, cross_set_cache);
   MoveList *ranked_moves = move_list_create(INFERENCE_STEER_MOVE_LIST_CAPACITY);
   MoveList *best_move = move_list_create(1);
   Move *plays = malloc_or_die(sizeof(Move) * INFERENCE_STEER_MAX_PLAYS);
-  for (int rack_idx = worker->first_rack_index;
-       rack_idx < worker->end_rack_index; rack_idx++) {
-    worker->racks[rack_idx].was_sampled = false;
-    worker->racks[rack_idx].is_usable = false;
-    if (!steer_was_stopped(worker->args) && !steer_time_is_up(worker)) {
-      steer_sample_rack(worker, rack_idx, rack_game, rollout_game, ranked_moves,
-                        best_move, plays);
+  const int target_index = worker->args->target_index;
+  BestMoveCarry *ply0_carry =
+      steer_player_can_carry_lanes(worker->base_game, 1 - target_index)
+          ? best_move_carry_create(STEER_PLY0_CARRY_BUCKETS, true)
+          : NULL;
+  BestMoveCarry *ply1_carry =
+      steer_player_can_carry_lanes(worker->base_game, target_index) &&
+              game_get_real_bag_size(worker->base_game) <=
+                  STEER_PLY1_CARRY_MAX_BAG + (RACK_SIZE)
+          ? best_move_carry_create(STEER_PLY1_CARRY_BUCKETS, true)
+          : NULL;
+  while (!steer_was_stopped(worker->args) && !steer_time_is_up(worker)) {
+    const int rack_idx = atomic_fetch_add_explicit(worker->next_rack_index, 1,
+                                                   memory_order_relaxed);
+    if (rack_idx >= worker->args->num_racks) {
+      break;
     }
+    steer_sample_rack(worker, rack_idx, rack_game, rollout_game, ranked_moves,
+                      best_move, plays, ply0_carry, ply1_carry);
   }
+  best_move_carry_destroy(ply1_carry);
+  best_move_carry_destroy(ply0_carry);
   free(plays);
   move_list_destroy(best_move);
   move_list_destroy(ranked_moves);
   game_destroy(rollout_game);
+  cross_set_cache_destroy(cross_set_cache);
   game_destroy(rack_game);
-  (void)gen_set_movegen_budget(NULL);
+  (void)gen_set_movegen_budget(previous_budget);
   return NULL;
 }
 
@@ -506,26 +569,29 @@ int inference_steer_fit(const InferenceSteerArgs *args,
   ctimer_start(&timer);
 
   const int num_workers = args->num_threads < 1 ? 1 : args->num_threads;
-  SteerRack *racks = malloc_or_die(sizeof(SteerRack) * (size_t)num_racks);
+  SteerRack *racks = calloc_or_die((size_t)num_racks, sizeof(SteerRack));
+  _Atomic int next_rack_index;
+  atomic_init(&next_rack_index, 0);
   SteerWorker *workers =
       malloc_or_die(sizeof(SteerWorker) * (size_t)num_workers);
+  MovegenBudget *budget = gen_get_movegen_budget();
   for (int worker_idx = 0; worker_idx < num_workers; worker_idx++) {
     workers[worker_idx] = (SteerWorker){
         .args = args,
         .timer = &timer,
         .base_game = base_game,
         .target_fixed_tiles = &target_fixed_tiles,
-        .first_rack_index =
-            (int)(((int64_t)num_racks * worker_idx) / num_workers),
-        .end_rack_index =
-            (int)(((int64_t)num_racks * (worker_idx + 1)) / num_workers),
+        .next_rack_index = &next_rack_index,
         .racks = racks,
-        .movegen_budget = gen_get_movegen_budget(),
+        .movegen_budget = budget,
     };
+  }
+  for (int worker_idx = 1; worker_idx < num_workers; worker_idx++) {
     cpthread_create(&workers[worker_idx].cpthread_id, steer_worker,
                     &workers[worker_idx]);
   }
-  for (int worker_idx = 0; worker_idx < num_workers; worker_idx++) {
+  steer_worker(&workers[0]);
+  for (int worker_idx = 1; worker_idx < num_workers; worker_idx++) {
     cpthread_join(workers[worker_idx].cpthread_id);
   }
   free(workers);

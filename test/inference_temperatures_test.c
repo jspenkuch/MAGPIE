@@ -8,6 +8,7 @@
 #include "../src/def/thread_control_defs.h"
 #include "../src/ent/alias_method.h"
 #include "../src/ent/bag.h"
+#include "../src/ent/encoded_rack.h"
 #include "../src/ent/equity.h"
 #include "../src/ent/game.h"
 #include "../src/ent/inference_args.h"
@@ -42,6 +43,7 @@ enum {
   // many tiles, between the knots of its table.
   INFERENCE_TEMPERATURES_TEST_MAX_BAG = 40,
   INFERENCE_TEMPERATURES_TEST_FIT_GAMES = 3,
+  INFERENCE_TEMPERATURES_TEST_GRID_LEN = 15,
 };
 
 #define INFERENCE_TEMPERATURES_TEST_TABLE                                      \
@@ -440,10 +442,213 @@ static void test_inference_temperature_fit_command(void) {
   free(dir);
 }
 
+static double alias_method_leave_probability(const InferenceResults *results,
+                                             const Rack *truth) {
+  const AliasMethod *alias_method = inference_results_get_alias_method(results);
+  if (alias_method->num_items == 0) {
+    return 0.0;
+  }
+  Rack rack;
+  rack_set_dist_size_and_reset(&rack, rack_get_dist_size(truth));
+  double total = 0.0;
+  for (uint32_t item_idx = 0; item_idx < alias_method->num_items; item_idx++) {
+    const AliasMethodItem *item = &alias_method->items[item_idx];
+    rack_decode(&item->rack, &rack);
+    if (racks_are_equal(&rack, truth)) {
+      total += item->probability;
+    }
+    rack_decode(&alias_method->items[item->alias].rack, &rack);
+    if (racks_are_equal(&rack, truth)) {
+      total += 1.0 - item->probability;
+    }
+  }
+  return total / (double)alias_method->num_items;
+}
+
+static void assert_temperature_grid_matches_infer(
+    const Config *config, const Game *game, const Move *move, Rack *played,
+    Rack *known, Rack *observer, const Rack *truth_leave, int target_num_exch,
+    int num_threads) {
+  static const double grid_points[INFERENCE_TEMPERATURES_TEST_GRID_LEN] = {
+      0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 100000};
+  Equity temperatures[INFERENCE_TEMPERATURES_TEST_GRID_LEN];
+  for (int temp_idx = 0; temp_idx < INFERENCE_TEMPERATURES_TEST_GRID_LEN;
+       temp_idx++) {
+    temperatures[temp_idx] = double_to_equity(grid_points[temp_idx]);
+  }
+  const int mover = game_get_player_on_turn_index(game);
+  ThreadControl *thread_control = config_get_thread_control(config);
+  const Equity margin = int_to_equity(INFERENCE_TEMPERATURES_EQUITY_MARGIN);
+
+  InferenceArgs grid_args;
+  infer_args_fill(&grid_args, 0, margin, NULL, game, num_threads, 0, 0,
+                  thread_control, false, true, mover,
+                  target_num_exch > 0 ? 0 : move_get_score(move),
+                  target_num_exch, played, known, observer);
+  if (target_num_exch == 0) {
+    grid_args.target_move = move;
+  }
+  double grid_probabilities[INFERENCE_TEMPERATURES_TEST_GRID_LEN] = {0};
+  InferenceCtx *ctx = NULL;
+  ErrorStack *error_stack = error_stack_create();
+  thread_control_set_status(thread_control, THREAD_CONTROL_STATUS_STARTED);
+  infer_evaluate_temperature_grid(&grid_args, &ctx, temperatures,
+                                  INFERENCE_TEMPERATURES_TEST_GRID_LEN,
+                                  truth_leave, grid_probabilities, error_stack);
+  assert(error_stack_is_empty(error_stack));
+  assert(grid_probabilities[INFERENCE_TEMPERATURES_TEST_GRID_LEN - 1] > 0.0);
+
+  InferenceResults *results = inference_results_create(NULL);
+  for (int temp_idx = 0; temp_idx < INFERENCE_TEMPERATURES_TEST_GRID_LEN;
+       temp_idx++) {
+    InferenceArgs single_args;
+    infer_args_fill(&single_args, 0, margin, NULL, game, 1, 0, 0,
+                    thread_control, false, true, mover,
+                    target_num_exch > 0 ? 0 : move_get_score(move),
+                    target_num_exch, played, known, observer);
+    single_args.temperature = temperatures[temp_idx];
+    if (target_num_exch == 0) {
+      single_args.target_move = move;
+    }
+    thread_control_set_status(thread_control, THREAD_CONTROL_STATUS_STARTED);
+    infer(&single_args, &ctx, results, error_stack);
+    assert(error_stack_is_empty(error_stack));
+    const double expected_probability =
+        alias_method_leave_probability(results, truth_leave);
+    assert(fabs(grid_probabilities[temp_idx] - expected_probability) < 1e-12);
+  }
+  inference_results_destroy(results);
+  inference_ctx_destroy(ctx);
+  error_stack_destroy(error_stack);
+}
+
+// Verifies single-pass infer_evaluate_temperature_grid matches calling infer()
+// at every temperature in the 15-temperature grid (including T = 100000)
+// within 1e-12 across non-census placements, census placements, and exchanges,
+// on both 1 and 4 threads.
+static void test_infer_evaluate_temperature_grid_parity(void) {
+  Config *config = config_create_or_die(
+      "set -lex CSW21 -wmp false -s1 equity -s2 equity -r1 all -r2 all");
+  Game *game = config_game_create(config);
+  game_reset(game);
+  game_seed(game, INFERENCE_TEMPERATURES_TEST_SEED);
+  draw_starting_racks(game);
+  MoveList *best_list = move_list_create(1);
+  const int ld_size = ld_get_size(game_get_ld(game));
+  Rack played;
+  Rack known;
+  Rack observer;
+  Rack truth_leave;
+  rack_set_dist_size_and_reset(&played, ld_size);
+  rack_set_dist_size_and_reset(&known, ld_size);
+  rack_set_dist_size_and_reset(&observer, ld_size);
+  rack_set_dist_size_and_reset(&truth_leave, ld_size);
+
+  bool checked_non_census = false;
+  bool checked_census = false;
+  const Move *best = get_top_equity_move(game, best_list);
+  while (!game_over(game) && (!checked_non_census || !checked_census)) {
+    const int bag = game_get_real_bag_size(game);
+    if (bag > 0 && bag <= INFERENCE_TEMPERATURES_TEST_MAX_BAG &&
+        move_get_type(best) == GAME_EVENT_TILE_PLACEMENT_MOVE) {
+      const int tiles_played = move_get_tiles_played(best);
+      const int leave_tiles = (RACK_SIZE)-tiles_played;
+      const bool want_non_census =
+          !checked_non_census && leave_tiles >= 1 &&
+          leave_tiles < INFERENCE_CENSUS_MIN_TILES_TO_INFER;
+      const bool want_census =
+          !checked_census && leave_tiles >= INFERENCE_CENSUS_MIN_TILES_TO_INFER;
+      if (want_non_census || want_census) {
+        const int mover = game_get_player_on_turn_index(game);
+        set_played_tiles(best, &played);
+        rack_reset(&known);
+        rack_copy(&observer,
+                  player_get_rack(game_get_player(game, 1 - mover)));
+        rack_copy(&truth_leave, player_get_rack(game_get_player(game, mover)));
+        rack_subtract_using_floor_zero(&truth_leave, &played);
+        assert_temperature_grid_matches_infer(config, game, best, &played,
+                                              &known, &observer, &truth_leave,
+                                              0, 1);
+        assert_temperature_grid_matches_infer(config, game, best, &played,
+                                              &known, &observer, &truth_leave,
+                                              0, 4);
+        if (want_non_census) {
+          checked_non_census = true;
+        }
+        if (want_census) {
+          checked_census = true;
+        }
+      }
+    }
+    play_move(best, game, NULL);
+    best = get_top_equity_move(game, best_list);
+  }
+  assert(checked_non_census);
+  assert(checked_census);
+  move_list_destroy(best_list);
+  game_destroy(game);
+  config_destroy(config);
+
+  // Also verify exchange parity on the small alphabet so all 15 temperatures
+  // run quickly in both single-thread and multi-thread modes.
+  Config *ab_config = config_create_or_die(
+      "set -lex CSW21_ab -ld english_ab -wmp false -s1 equity -s2 equity -r1 "
+      "all -r2 all");
+  Game *ab_game = config_game_create(ab_config);
+  game_reset(ab_game);
+  game_seed(ab_game, INFERENCE_TEMPERATURES_TEST_SEED + 7);
+  draw_starting_racks(ab_game);
+  MoveList *ab_best_list = move_list_create(1);
+  play_move(get_top_equity_move(ab_game, ab_best_list), ab_game, NULL);
+  const int ab_ld_size = ld_get_size(game_get_ld(ab_game));
+  const int ab_mover = game_get_player_on_turn_index(ab_game);
+  Rack ab_played;
+  Rack ab_known;
+  Rack ab_observer;
+  Rack ab_truth_leave;
+  rack_set_dist_size_and_reset(&ab_played, ab_ld_size);
+  rack_set_dist_size_and_reset(&ab_known, ab_ld_size);
+  rack_set_dist_size_and_reset(&ab_observer, ab_ld_size);
+  rack_set_dist_size_and_reset(&ab_truth_leave, ab_ld_size);
+  rack_copy(&ab_observer,
+            player_get_rack(game_get_player(ab_game, 1 - ab_mover)));
+  // Pick an actual admitted exchange leave from the alias table so the prior
+  // probability is guaranteed nonzero and multiple exchanged multisets can
+  // collapse onto the same kept leave.
+  InferenceResults *ab_probe_results = inference_results_create(NULL);
+  InferenceArgs ab_probe_args;
+  ThreadControl *ab_tc = config_get_thread_control(ab_config);
+  infer_args_fill(&ab_probe_args, 0,
+                  int_to_equity(INFERENCE_TEMPERATURES_EQUITY_MARGIN), NULL,
+                  ab_game, 1, 0, 0, ab_tc, false, true, ab_mover, 0, 3,
+                  &ab_played, &ab_known, &ab_observer);
+  ab_probe_args.temperature = double_to_equity(100000.0);
+  ErrorStack *ab_es = error_stack_create();
+  thread_control_set_status(ab_tc, THREAD_CONTROL_STATUS_STARTED);
+  infer_without_ctx(&ab_probe_args, ab_probe_results, ab_es);
+  assert(error_stack_is_empty(ab_es));
+  const AliasMethod *ab_probe_am =
+      inference_results_get_alias_method(ab_probe_results);
+  assert(ab_probe_am->num_items > 0);
+  rack_decode(&ab_probe_am->items[0].rack, &ab_truth_leave);
+  inference_results_destroy(ab_probe_results);
+  error_stack_destroy(ab_es);
+  assert_temperature_grid_matches_infer(ab_config, ab_game, NULL, &ab_played,
+                                        &ab_known, &ab_observer,
+                                        &ab_truth_leave, 3, 1);
+  assert_temperature_grid_matches_infer(ab_config, ab_game, NULL, &ab_played,
+                                        &ab_known, &ab_observer,
+                                        &ab_truth_leave, 3, 4);
+  move_list_destroy(ab_best_list);
+  game_destroy(ab_game);
+  config_destroy(ab_config);
+}
+
 void test_inference_temperatures(void) {
   test_inference_temperatures_file();
   test_inference_temperatures_config();
   test_inference_temperatures_inference();
+  test_infer_evaluate_temperature_grid_parity();
   test_inference_temperature_fit_band_edges();
   test_inference_temperature_fit_command();
 }

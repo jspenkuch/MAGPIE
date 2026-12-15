@@ -5,13 +5,10 @@
 #include "../def/game_history_defs.h"
 #include "../def/letter_distribution_defs.h"
 #include "../def/thread_control_defs.h"
-#include "../ent/alias_method.h"
 #include "../ent/data_filepaths.h"
-#include "../ent/encoded_rack.h"
 #include "../ent/equity.h"
 #include "../ent/game.h"
 #include "../ent/inference_args.h"
-#include "../ent/inference_results.h"
 #include "../ent/letter_distribution.h"
 #include "../ent/move.h"
 #include "../ent/player.h"
@@ -35,7 +32,7 @@ enum {
   INFERENCE_TEMPERATURE_FIT_NUMBER_OF_TEMPERATURES =
       INFERENCE_TEMPERATURE_FIT_GRID_SIZE + 1,
   // The grid index of temperature 8, the constant default, for comparison.
-  INFERENCE_TEMPERATURE_FIT_T8_INDEX = 9,
+  INFERENCE_TEMPERATURE_FIT_T8_INDEX = 8,
   INFERENCE_TEMPERATURE_FIT_INITIAL_CAPACITY = 1024,
   // Points: every leave is admitted, as in softmax inference.
   INFERENCE_TEMPERATURE_FIT_MARGIN = 10000,
@@ -68,7 +65,6 @@ typedef struct FitObservation {
 
 typedef struct FitWorker {
   InferenceCtx *inference_ctx;
-  InferenceResults *inference_results;
   Rack played;
   Rack known;
   Rack observer;
@@ -113,31 +109,6 @@ static int fit_get_band(const int *edges, int bag) {
     }
   }
   return INFERENCE_TEMPERATURE_FIT_NUMBER_OF_BANDS - 1;
-}
-
-// The posterior probability of truth, read from the alias table the
-// inference sampled from.
-static double fit_get_probability(const InferenceResults *results,
-                                  const Rack *truth) {
-  const AliasMethod *alias_method = inference_results_get_alias_method(results);
-  if (alias_method->num_items == 0) {
-    return 0;
-  }
-  Rack rack;
-  rack_set_dist_size_and_reset(&rack, rack_get_dist_size(truth));
-  double total = 0;
-  for (uint32_t item_idx = 0; item_idx < alias_method->num_items; item_idx++) {
-    const AliasMethodItem *item = &alias_method->items[item_idx];
-    rack_decode(&item->rack, &rack);
-    if (racks_are_equal(&rack, truth)) {
-      total += item->probability;
-    }
-    rack_decode(&alias_method->items[item->alias].rack, &rack);
-    if (racks_are_equal(&rack, truth)) {
-      total += 1 - item->probability;
-    }
-  }
-  return total / alias_method->num_items;
 }
 
 static void fit_add_observation(FitWorker *worker,
@@ -195,31 +166,33 @@ static void fit_observe_move(void *data, int worker_index, const Game *game,
   rack_copy(&worker->observer,
             player_get_rack(game_get_player(game, 1 - target_index)));
   double probabilities[INFERENCE_TEMPERATURE_FIT_NUMBER_OF_TEMPERATURES];
-  ErrorStack *error_stack = error_stack_create();
+  Equity temperatures[INFERENCE_TEMPERATURE_FIT_NUMBER_OF_TEMPERATURES];
   for (int temperature_idx = 0;
        temperature_idx < INFERENCE_TEMPERATURE_FIT_NUMBER_OF_TEMPERATURES;
        temperature_idx++) {
-    InferenceArgs inference_args;
-    infer_args_fill(&inference_args, 0,
-                    int_to_equity(INFERENCE_TEMPERATURE_FIT_MARGIN), NULL, game,
-                    1, worker_index, 0, shared->args->thread_control, false,
-                    true, target_index, move_get_score(move),
-                    is_exchange ? move_get_tiles_played(move) : 0,
-                    &worker->played, &worker->known, &worker->observer);
-    inference_args.temperature =
+    temperatures[temperature_idx] =
         double_to_equity(inference_temperature_fit_grid[temperature_idx]);
-    if (!is_exchange) {
-      inference_args.target_move = move;
-    }
-    infer(&inference_args, &worker->inference_ctx, worker->inference_results,
-          error_stack);
-    if (!error_stack_is_empty(error_stack)) {
-      error_stack_destroy(error_stack);
-      fit_count_failure(shared);
-      return;
-    }
-    probabilities[temperature_idx] =
-        fit_get_probability(worker->inference_results, leave);
+  }
+  InferenceArgs inference_args;
+  infer_args_fill(&inference_args, 0,
+                  int_to_equity(INFERENCE_TEMPERATURE_FIT_MARGIN), NULL, game,
+                  1, worker_index, 0, shared->args->thread_control, false, true,
+                  target_index, move_get_score(move),
+                  is_exchange ? move_get_tiles_played(move) : 0,
+                  &worker->played, &worker->known, &worker->observer);
+  inference_args.temperature = temperatures[0];
+  if (!is_exchange) {
+    inference_args.target_move = move;
+  }
+  ErrorStack *error_stack = error_stack_create();
+  infer_evaluate_temperature_grid(
+      &inference_args, &worker->inference_ctx, temperatures,
+      INFERENCE_TEMPERATURE_FIT_NUMBER_OF_TEMPERATURES, leave, probabilities,
+      error_stack);
+  if (!error_stack_is_empty(error_stack)) {
+    error_stack_destroy(error_stack);
+    fit_count_failure(shared);
+    return;
   }
   error_stack_destroy(error_stack);
   const double prior = probabilities[INFERENCE_TEMPERATURE_FIT_PRIOR_INDEX];
@@ -461,7 +434,6 @@ void inference_temperature_fit(const InferenceTemperatureFitArgs *args,
        worker_idx++) {
     FitWorker *worker = &shared.workers[worker_idx];
     worker->inference_ctx = NULL;
-    worker->inference_results = inference_results_create(NULL);
     rack_set_dist_size_and_reset(&worker->played, ld_size);
     rack_set_dist_size_and_reset(&worker->known, ld_size);
     rack_set_dist_size_and_reset(&worker->observer, ld_size);
@@ -484,7 +456,6 @@ void inference_temperature_fit(const InferenceTemperatureFitArgs *args,
        worker_idx++) {
     FitWorker *worker = &shared.workers[worker_idx];
     inference_ctx_destroy(worker->inference_ctx);
-    inference_results_destroy(worker->inference_results);
     free(worker->observations);
   }
   free(shared.workers);
