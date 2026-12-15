@@ -901,6 +901,12 @@ typedef struct ReorderItemHead {
   uint32_t head;
 } ReorderItemHead;
 
+typedef struct ReorderKeyGroup {
+  uint64_t key;
+  uint32_t start;
+  uint32_t len;
+} ReorderKeyGroup;
+
 static int reorder_pair_cmp(const void *a, const void *b) {
   const ReorderItemHead *first = (const ReorderItemHead *)a;
   const ReorderItemHead *second = (const ReorderItemHead *)b;
@@ -1078,6 +1084,26 @@ static KWG *make_dawg_tail_reorder(const DictionaryWordList *words) {
   }
   qsort(pairs, total_items, sizeof(ReorderItemHead), reorder_pair_cmp);
 
+  // Build unique-key run index in one O(total_items) pass so the greedy loop
+  // looks up each item's containing-head group in O(log num_groups) without
+  // re-scanning the run length.
+  ReorderKeyGroup *groups = malloc_or_die(
+      (total_items > 0 ? total_items : 1) * sizeof(ReorderKeyGroup));
+  uint32_t num_groups = 0;
+  size_t group_start = 0;
+  while (group_start < total_items) {
+    const uint64_t key = pairs[group_start].key;
+    size_t group_end = group_start + 1;
+    while (group_end < total_items && pairs[group_end].key == key) {
+      group_end++;
+    }
+    groups[num_groups].key = key;
+    groups[num_groups].start = (uint32_t)group_start;
+    groups[num_groups].len = (uint32_t)(group_end - group_start);
+    num_groups++;
+    group_start = group_end;
+  }
+
   // Heads sorted by ascending size: pack (size << 32 | head) into a 64-bit key
   // (no context-carrying comparator needed), plain-sort, then read the head
   // index back from the low 32 bits. Full-width, so it is safe for state graphs
@@ -1110,24 +1136,26 @@ static KWG *make_dawg_tail_reorder(const DictionaryWordList *words) {
     for (uint32_t item_idx = 0; item_idx < subset_size; item_idx++) {
       const uint64_t key = items[subset_head][item_idx];
       uint32_t low_idx = 0;
-      uint32_t high_idx = (uint32_t)total_items;
+      uint32_t high_idx = num_groups;
       while (low_idx < high_idx) {
         const uint32_t mid_idx = low_idx + (high_idx - low_idx) / 2;
-        if (pairs[mid_idx].key < key) {
+        if (groups[mid_idx].key < key) {
           low_idx = mid_idx + 1;
         } else {
           high_idx = mid_idx;
         }
       }
-      uint32_t group_end = low_idx;
-      while (group_end < total_items && pairs[group_end].key == key) {
-        group_end++;
-      }
-      const uint32_t group_len = group_end - low_idx;
+      const uint32_t group_len = groups[low_idx].len;
       if (group_len < rarest_len) {
         rarest_len = group_len;
-        rarest_start = low_idx;
+        rarest_start = groups[low_idx].start;
+        if (rarest_len == 1) {
+          break;
+        }
       }
+    }
+    if (rarest_len <= 1) {
+      continue;
     }
     uint32_t best_superset = UINT32_MAX;
     uint32_t best_superset_size = UINT32_MAX;
@@ -1184,6 +1212,7 @@ static KWG *make_dawg_tail_reorder(const DictionaryWordList *words) {
   free(item_count);
   free(tail_child);
   free(is_head);
+  free(groups);
   free(pairs);
   free(heads_by_size);
   free(has_tail);

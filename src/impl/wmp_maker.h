@@ -36,4 +36,13 @@ WMP *make_wmp_from_words(const DictionaryWordList *words,
 WMP *make_wmp_from_kwg(const KWG *kwg, const LetterDistribution *ld,
                        int num_threads);
 
+// Serialization-only builders that skip constructing the runtime blankless
+// lookup index and Bloom filters (wmp_write_to_file does not serialize them).
+// Returned WMPs are only suitable for wmp_write_to_file and wmp_destroy.
+WMP *make_wmp_from_words_no_index(const DictionaryWordList *words,
+                                  const LetterDistribution *ld,
+                                  int num_threads);
+WMP *make_wmp_from_kwg_no_index(const KWG *kwg, const LetterDistribution *ld,
+                                int num_threads);
+
 #endif

@@ -1,3 +1,4 @@
+#include "../src/compat/memory_info.h"
 #include "../src/ent/conversion_results.h"
 #include "../src/impl/convert.h"
 #include "../src/util/io_util.h"
@@ -13,12 +14,16 @@ int main(int argc, char *argv[]) {
                   argv[0]);
     return EXIT_FAILURE;
   }
+  int num_threads = get_num_cores();
+  if (num_threads < 1) {
+    num_threads = 1;
+  }
   const ConversionArgs args = {
       .conversion_type_string = argv[1],
       .input_and_output_name = argv[2],
       .data_paths = argc >= 4 ? argv[3] : "./data",
       .ld_name = argc == 5 ? argv[4] : NULL,
-      .num_threads = 1,
+      .num_threads = num_threads,
   };
   ErrorStack *error_stack = error_stack_create();
   ConversionResults *results = conversion_results_create();
