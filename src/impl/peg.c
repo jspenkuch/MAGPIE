@@ -67,6 +67,44 @@ static const int PEG_DEFAULT_HALVING_COUNTS[] = {32, 16, 8, 4, 2};
 // Two win%s closer than this are tied: floating-point noise, not a result.
 #define PEG_WIN_PCT_TIE_TOLERANCE 1e-9
 
+// Cut sentinel for inner first-win branch-and-bound: strictly below every valid
+// first-win candidate average in [-1.0, +1.0].
+#define PEG_NEST_CUT_SENTINEL (-2.0)
+// Floating-point margin for inner first-win branch-and-bound pruning.
+#define PEG_NEST_CUTOFF_EPS 1e-12
+
+enum {
+  // Max scenario weight for strict-tie branch-and-bound pruning: at standard
+  // RACK_SIZE=7, PEG_MAX_BAG=4, weight <= 11*10*9*8 = 7920, so distinct
+  // integer-numerator averages differ by >= 1e-8 >> PEG_NEST_CUTOFF_EPS.
+  PEG_NEST_STRICT_TIE_MAX_WEIGHT = 10000,
+};
+
+// Independent second hash lane and SplitMix64 avalanche constants for 128-bit
+// nested-cache keys (too wide for enum constants).
+#define PEG_HASH2_OFFSET_BASIS 0x517CC1B727220A95ULL
+#define PEG_HASH2_STEP_ADD 0x9E3779B97F4A7C15ULL
+#define PEG_HASH2_PRIME 0xBF58476D1CE4E5B9ULL
+#define PEG_SPLITMIX_MUL1 0xBF58476D1CE4E5B9ULL
+#define PEG_SPLITMIX_MUL2 0x94D049BB133111EBULL
+
+static_assert(PEG_MAX_BAG <= 7,
+              "packed split key holds up to 7 tiles in uint64_t");
+static_assert(PEG_NEST_FIELD_MAX <= 64,
+              "inner cutoff done_mask tracks up to 64 candidates");
+static_assert((PEG_EXACT_CACHE_BUCKETS & (PEG_EXACT_CACHE_BUCKETS - 1)) == 0,
+              "exact cache bucket count must be a power of two");
+static_assert((PEG_EXACT_CACHE_BUCKETS_BOUNDED &
+               (PEG_EXACT_CACHE_BUCKETS_BOUNDED - 1)) == 0,
+              "bounded exact cache bucket count must be a power of two");
+static_assert((PEG_INFO_CACHE_BUCKETS & (PEG_INFO_CACHE_BUCKETS - 1)) == 0,
+              "info cache bucket count must be a power of two");
+static_assert((PEG_INFO_CACHE_BUCKETS_BOUNDED &
+               (PEG_INFO_CACHE_BUCKETS_BOUNDED - 1)) == 0,
+              "bounded info cache bucket count must be a power of two");
+static_assert((PEG_NESTED_CACHE_STRIPES & (PEG_NESTED_CACHE_STRIPES - 1)) == 0,
+              "nested cache stripe count must be a power of two");
+
 // Solve-scoped cache mapping a post-candidate board signature to its
 // per-candidate pruned KWG. At an emptier (0-in-bag) endgame leaf the pruned
 // KWG depends only on the post-cand board and the union of both racks (all
@@ -80,8 +118,58 @@ typedef struct PegPruneCache {
   uint64_t *keys; // 0 marks an empty slot
   KWG **values;   // owned; destroyed with the cache
   int capacity;   // power of two
+  int max_count;  // load ceiling before atomic full short-circuit
   int count;
+  atomic_bool full;
 } PegPruneCache;
+
+typedef struct PegHash128 {
+  uint64_t h1;
+  uint64_t h2;
+} PegHash128;
+
+// One evaluated split of an inner cascade's winning choice: exact lossless
+// (k_drawn, n_bag_rem, sorted mover_drawn, sorted bag_remaining) key and the
+// on-turn player's leaf outcome (mover_spread).
+typedef struct PegSplitOutcome {
+  uint64_t split_key;
+  double mover_spread;
+} PegSplitOutcome;
+
+typedef struct PegExactCacheEntry {
+  uint64_t h1;
+  uint64_t h2;
+  double value;
+  bool valid;
+} PegExactCacheEntry;
+
+typedef struct PegInfoCacheEntry {
+  uint64_t h1;
+  uint64_t h2;
+  double best_val;
+  Move choice;
+  PegSplitOutcome *splits; // owned; sorted ascending by split_key
+  int n_splits;
+  int n_stages;
+  bool valid;
+  bool none;
+} PegInfoCacheEntry;
+
+// Per-solve lock-sharded memoization tables for nested pre-endgame lookahead:
+// - exact_entries: exact-state verdicts for peg_nested_best_reply and
+//   peg_nested_endgame_value (2-way set-associative, striped mutexes).
+// - info_entries: info-state cascade choices + winning per-split outcomes for
+//   peg_inner_cascade and peg_hoisted_reply (2-way set-associative, striped
+//   mutexes).
+// Allocated only when PegArgs.nested_enabled is true; NULL otherwise.
+typedef struct PegNestedCache {
+  cpthread_mutex_t exact_stripes[PEG_NESTED_CACHE_STRIPES];
+  cpthread_mutex_t info_stripes[PEG_NESTED_CACHE_STRIPES];
+  PegExactCacheEntry *exact_entries;
+  PegInfoCacheEntry *info_entries;
+  int exact_buckets; // power of two; total slots = exact_buckets * WAYS
+  int info_buckets;  // power of two; total slots = info_buckets * WAYS
+} PegNestedCache;
 
 // A reusable scratch frame for the nested recursion: one game (a candidate
 // template or a per-scenario sub-game) and one candidate move list. Acquired
@@ -161,9 +249,11 @@ typedef struct PegChoiceEntry {
   int n_letters;
   MachineLetter letters[RACK_SIZE];
   bool none;
+  bool has_info_key;
   int n_stages;
   double best_val;
   Move move;
+  PegHash128 info_key;
 } PegChoiceEntry;
 
 typedef struct PegChoiceCache {
@@ -194,6 +284,8 @@ typedef struct PegWorker {
   PegSharedEndgameTT *shared_eg_tt;
   // Shared per-solve cache of per-candidate leaf prunes (see PegPruneCache).
   PegPruneCache *prune_cache;
+  // Shared per-solve memoization caches for nested lookahead (NULL when off).
+  PegNestedCache *nested_cache;
   // PegArgs.disable_best_reply_shortcuts, for every leaf endgame solve.
   bool disable_best_reply_shortcuts;
   // PegArgs.first_win, for every leaf endgame solve.
@@ -1791,7 +1883,9 @@ static PegPruneCache *peg_prune_cache_create(void) {
   PegPruneCache *cache = malloc_or_die(sizeof(*cache));
   cpthread_mutex_init(&cache->mutex);
   cache->capacity = PEG_PRUNE_CACHE_CAPACITY;
+  cache->max_count = PEG_PRUNE_CACHE_MAX_COUNT;
   cache->count = 0;
+  atomic_init(&cache->full, false);
   cache->keys = calloc_or_die((size_t)cache->capacity, sizeof(uint64_t));
   cache->values = calloc_or_die((size_t)cache->capacity, sizeof(KWG *));
   return cache;
@@ -1848,6 +1942,10 @@ static void peg_generate_possible_words(const Game *game, const KWG *kwg,
 // parent prune rather than caching.
 static const KWG *peg_prune_cache_get(PegPruneCache *cache, const Game *game,
                                       int mover_idx) {
+  const KWG *parent_kwg = game_get_effective_kwg(game, mover_idx);
+  if (atomic_load_explicit(&cache->full, memory_order_acquire)) {
+    return parent_kwg;
+  }
   const uint64_t key = peg_board_signature(game);
   const uint32_t mask = (uint32_t)cache->capacity - 1;
   cpthread_mutex_lock(&cache->mutex);
@@ -1860,9 +1958,13 @@ static const KWG *peg_prune_cache_get(PegPruneCache *cache, const Game *game,
     }
     slot = (slot + 1) & mask;
   }
+  if (cache->count >= cache->max_count) {
+    atomic_store_explicit(&cache->full, true, memory_order_release);
+    cpthread_mutex_unlock(&cache->mutex);
+    return parent_kwg;
+  }
   cpthread_mutex_unlock(&cache->mutex);
 
-  const KWG *parent_kwg = game_get_effective_kwg(game, mover_idx);
   DictionaryWordList *word_list = dictionary_word_list_create();
   peg_generate_possible_words(game, parent_kwg, word_list);
   KWG *built = make_kwg_from_words_small(word_list, KWG_MAKER_OUTPUT_GADDAG,
@@ -1880,7 +1982,8 @@ static const KWG *peg_prune_cache_get(PegPruneCache *cache, const Game *game,
     }
     slot = (slot + 1) & mask;
   }
-  if (cache->count >= cache->capacity - 1) {
+  if (cache->count >= cache->max_count) {
+    atomic_store_explicit(&cache->full, true, memory_order_release);
     cpthread_mutex_unlock(&cache->mutex);
     kwg_destroy(built);
     return parent_kwg;
@@ -1888,8 +1991,484 @@ static const KWG *peg_prune_cache_get(PegPruneCache *cache, const Game *game,
   cache->keys[slot] = key;
   cache->values[slot] = built;
   cache->count++;
+  if (cache->count >= cache->max_count) {
+    atomic_store_explicit(&cache->full, true, memory_order_release);
+  }
   cpthread_mutex_unlock(&cache->mutex);
   return built;
+}
+
+// ----- Nested-PEG memoization caches (PegNestedCache) -----------------------
+
+static inline uint64_t peg_mix64(uint64_t value) {
+  value ^= value >> 30;
+  value *= PEG_SPLITMIX_MUL1;
+  value ^= value >> 27;
+  value *= PEG_SPLITMIX_MUL2;
+  value ^= value >> 31;
+  return value;
+}
+
+static inline void peg_hash128_init(PegHash128 *hash, uint64_t domain_tag) {
+  hash->h1 = fnv64a_step(FNV_64_OFFSET_BASIS, domain_tag);
+  hash->h2 = peg_mix64(PEG_HASH2_OFFSET_BASIS ^ domain_tag);
+}
+
+static inline void peg_hash128_step(PegHash128 *hash, uint64_t value) {
+  hash->h1 = fnv64a_step(hash->h1, value);
+  uint64_t h2 = (hash->h2 ^ (value + PEG_HASH2_STEP_ADD)) * PEG_HASH2_PRIME;
+  h2 ^= h2 >> 31;
+  hash->h2 = h2;
+}
+
+static inline void peg_hash128_finish(PegHash128 *hash) {
+  const uint64_t h1 = peg_mix64(hash->h1 ^ (hash->h2 >> 17));
+  const uint64_t h2 = peg_mix64(hash->h2 ^ (h1 >> 23));
+  hash->h1 = h1;
+  hash->h2 = h2;
+}
+
+static inline void peg_hash128_board(PegHash128 *hash, const Board *board) {
+  uint64_t word = 0;
+  int byte_idx = 0;
+  for (int row = 0; row < BOARD_DIM; row++) {
+    for (int col = 0; col < BOARD_DIM; col++) {
+      word |= ((uint64_t)board_get_letter(board, row, col)) << (byte_idx * 8);
+      byte_idx++;
+      if (byte_idx == 8) {
+        peg_hash128_step(hash, word);
+        word = 0;
+        byte_idx = 0;
+      }
+    }
+  }
+  if (byte_idx > 0) {
+    peg_hash128_step(hash, word);
+  }
+}
+
+static inline void peg_hash128_rack(PegHash128 *hash, const Rack *rack,
+                                    int ld_size) {
+  uint64_t word = 0;
+  int byte_idx = 0;
+  for (int ml = 0; ml < ld_size; ml++) {
+    word |= ((uint64_t)(uint8_t)rack_get_letter(rack, (MachineLetter)ml))
+            << (byte_idx * 8);
+    byte_idx++;
+    if (byte_idx == 8) {
+      peg_hash128_step(hash, word);
+      word = 0;
+      byte_idx = 0;
+    }
+  }
+  if (byte_idx > 0) {
+    peg_hash128_step(hash, word);
+  }
+}
+
+static inline void peg_hash128_bytes(PegHash128 *hash, const uint8_t *bytes,
+                                     int count) {
+  uint64_t word = 0;
+  int byte_idx = 0;
+  for (int elem_idx = 0; elem_idx < count; elem_idx++) {
+    word |= ((uint64_t)bytes[elem_idx]) << (byte_idx * 8);
+    byte_idx++;
+    if (byte_idx == 8) {
+      peg_hash128_step(hash, word);
+      word = 0;
+      byte_idx = 0;
+    }
+  }
+  if (byte_idx > 0) {
+    peg_hash128_step(hash, word);
+  }
+}
+
+static PegNestedCache *peg_nested_cache_create(void) {
+  PegNestedCache *cache = malloc_or_die(sizeof(*cache));
+  for (int stripe_idx = 0; stripe_idx < PEG_NESTED_CACHE_STRIPES;
+       stripe_idx++) {
+    cpthread_mutex_init(&cache->exact_stripes[stripe_idx]);
+    cpthread_mutex_init(&cache->info_stripes[stripe_idx]);
+  }
+  const bool bounded = search_memory_is_bounded();
+  cache->exact_buckets =
+      bounded ? PEG_EXACT_CACHE_BUCKETS_BOUNDED : PEG_EXACT_CACHE_BUCKETS;
+  cache->info_buckets =
+      bounded ? PEG_INFO_CACHE_BUCKETS_BOUNDED : PEG_INFO_CACHE_BUCKETS;
+  const size_t exact_slots =
+      (size_t)cache->exact_buckets * PEG_NESTED_CACHE_WAYS;
+  const size_t info_slots = (size_t)cache->info_buckets * PEG_NESTED_CACHE_WAYS;
+  cache->exact_entries = calloc_or_die(exact_slots, sizeof(PegExactCacheEntry));
+  cache->info_entries = calloc_or_die(info_slots, sizeof(PegInfoCacheEntry));
+  return cache;
+}
+
+static void peg_nested_cache_destroy(PegNestedCache *cache) {
+  if (cache == NULL) {
+    return;
+  }
+  const size_t info_slots = (size_t)cache->info_buckets * PEG_NESTED_CACHE_WAYS;
+  for (size_t slot_idx = 0; slot_idx < info_slots; slot_idx++) {
+    free(cache->info_entries[slot_idx].splits);
+  }
+  free(cache->exact_entries);
+  free(cache->info_entries);
+  // No cpthread_mutex_destroy: project mutexes don't dynamically allocate.
+  free(cache);
+}
+
+static PegHash128 peg_exact_state_hash(const PegWorker *worker,
+                                       const Game *game, int on_turn,
+                                       int stage_fidelity, int depth,
+                                       int outer_fidelity, bool is_endgame) {
+  PegHash128 hash;
+  peg_hash128_init(&hash, 2ULL);
+  peg_hash128_board(&hash, game_get_board(game));
+  const int ld_size = ld_get_size(game_get_ld(game));
+  const Player *me = game_get_player(game, on_turn);
+  const Player *op = game_get_player(game, 1 - on_turn);
+  peg_hash128_rack(&hash, player_get_rack(me), ld_size);
+  peg_hash128_rack(&hash, player_get_rack(op), ld_size);
+  const Bag *bag = game_get_bag(game);
+  assert(bag_get_letters(bag) >= 0 && bag_get_letters(bag) <= PEG_MAX_BAG);
+  MachineLetter bag_tiles[PEG_MAX_BAG + 1] = {0};
+  const int peeked = bag_peek_tiles(bag, bag_tiles);
+  uint64_t bag_word = (uint64_t)(uint8_t)peeked;
+  for (int tile_idx = 0; tile_idx < peeked; tile_idx++) {
+    bag_word |= ((uint64_t)bag_tiles[tile_idx]) << ((tile_idx + 1) * 8);
+  }
+  peg_hash128_step(&hash, bag_word);
+  const int64_t spread = (int64_t)(player_get_score(me) - player_get_score(op));
+  peg_hash128_step(&hash, (uint64_t)spread);
+  const uint64_t meta1 =
+      ((uint64_t)(uint32_t)game_get_consecutive_scoreless_turns(game)) |
+      ((uint64_t)(uint32_t)game_get_game_end_reason(game) << 16) |
+      ((uint64_t)(uint32_t)on_turn << 32) |
+      ((uint64_t)(worker->first_win ? 1U : 0U) << 40) |
+      ((uint64_t)(is_endgame ? 1U : 0U) << 41);
+  peg_hash128_step(&hash, meta1);
+  const uint64_t meta2 = ((uint64_t)(uint32_t)stage_fidelity) |
+                         ((uint64_t)(uint32_t)depth << 16) |
+                         ((uint64_t)(uint32_t)outer_fidelity << 32);
+  peg_hash128_step(&hash, meta2);
+  peg_hash128_finish(&hash);
+  return hash;
+}
+
+static bool peg_exact_cache_lookup(PegNestedCache *cache, PegHash128 key,
+                                   double *out_value) {
+  const size_t bucket_idx =
+      (size_t)(key.h1 & (uint64_t)(cache->exact_buckets - 1));
+  const size_t stripe_idx = bucket_idx & (PEG_NESTED_CACHE_STRIPES - 1);
+  const size_t base = bucket_idx * PEG_NESTED_CACHE_WAYS;
+  cpthread_mutex_lock(&cache->exact_stripes[stripe_idx]);
+  for (int way_idx = 0; way_idx < PEG_NESTED_CACHE_WAYS; way_idx++) {
+    const PegExactCacheEntry *entry = &cache->exact_entries[base + way_idx];
+    if (entry->valid && entry->h1 == key.h1 && entry->h2 == key.h2) {
+      *out_value = entry->value;
+      cpthread_mutex_unlock(&cache->exact_stripes[stripe_idx]);
+      return true;
+    }
+  }
+  cpthread_mutex_unlock(&cache->exact_stripes[stripe_idx]);
+  return false;
+}
+
+static void peg_exact_cache_store(PegNestedCache *cache, PegHash128 key,
+                                  double value) {
+  const size_t bucket_idx =
+      (size_t)(key.h1 & (uint64_t)(cache->exact_buckets - 1));
+  const size_t stripe_idx = bucket_idx & (PEG_NESTED_CACHE_STRIPES - 1);
+  const size_t base = bucket_idx * PEG_NESTED_CACHE_WAYS;
+  cpthread_mutex_lock(&cache->exact_stripes[stripe_idx]);
+  int target_way = -1;
+  for (int way_idx = 0; way_idx < PEG_NESTED_CACHE_WAYS; way_idx++) {
+    const PegExactCacheEntry *entry = &cache->exact_entries[base + way_idx];
+    if (entry->valid && entry->h1 == key.h1 && entry->h2 == key.h2) {
+      target_way = way_idx;
+      break;
+    }
+    if (!entry->valid && target_way < 0) {
+      target_way = way_idx;
+    }
+  }
+  if (target_way < 0) {
+    target_way = (int)(key.h2 & (PEG_NESTED_CACHE_WAYS - 1));
+  }
+  PegExactCacheEntry *dst = &cache->exact_entries[base + target_way];
+  dst->h1 = key.h1;
+  dst->h2 = key.h2;
+  dst->value = value;
+  dst->valid = true;
+  cpthread_mutex_unlock(&cache->exact_stripes[stripe_idx]);
+}
+
+static uint64_t peg_pack_split_key(int k_drawn,
+                                   const MachineLetter *mover_drawn,
+                                   int n_bag_rem,
+                                   const MachineLetter *bag_remaining) {
+  assert(k_drawn >= 0 && n_bag_rem >= 0 && k_drawn + n_bag_rem <= PEG_MAX_BAG);
+  uint64_t key =
+      ((uint64_t)(uint8_t)k_drawn << 4) | (uint64_t)(uint8_t)n_bag_rem;
+  int shift = 8;
+  for (int tile_idx = 0; tile_idx < k_drawn; tile_idx++) {
+    key |= ((uint64_t)mover_drawn[tile_idx]) << shift;
+    shift += 8;
+  }
+  for (int tile_idx = 0; tile_idx < n_bag_rem; tile_idx++) {
+    key |= ((uint64_t)bag_remaining[tile_idx]) << shift;
+    shift += 8;
+  }
+  return key;
+}
+
+static int peg_split_outcome_cmp(const void *lhs, const void *rhs) {
+  const uint64_t key_a = ((const PegSplitOutcome *)lhs)->split_key;
+  const uint64_t key_b = ((const PegSplitOutcome *)rhs)->split_key;
+  return (key_a > key_b) - (key_a < key_b);
+}
+
+// Try to reuse a winning choice's cached per-split outcome for the actual
+// scenario in `game`, skipping peg_nested_play_actual. Sound only when
+// play_move draws exactly k_drawn = min(tiles_played, n_bag) tiles and the
+// remaining bag is already in ascending MachineLetter order matching
+// peg_nest_enum_splits (always true when n_bag_rem <= 1).
+static bool peg_try_reuse_split(const Game *game, int on_turn,
+                                const Move *choice,
+                                const PegSplitOutcome *splits, int n_splits,
+                                double *out_value) {
+  if (splits == NULL || n_splits <= 0) {
+    return false;
+  }
+  const game_event_t move_type = move_get_type(choice);
+  if (move_type != GAME_EVENT_TILE_PLACEMENT_MOVE &&
+      move_type != GAME_EVENT_PASS) {
+    return false;
+  }
+  const Bag *bag = game_get_bag(game);
+  const int n_bag = bag_get_letters(bag);
+  if (n_bag < 1 || n_bag > PEG_MAX_BAG) {
+    return false;
+  }
+  const Rack *on_turn_rack = player_get_rack(game_get_player(game, on_turn));
+  if (rack_get_total_letters(on_turn_rack) != RACK_SIZE) {
+    return false;
+  }
+  const int tiles_played =
+      move_type == GAME_EVENT_PASS ? 0 : move_get_tiles_played(choice);
+  const int k_drawn = tiles_played < n_bag ? tiles_played : n_bag;
+  const int n_bag_rem = n_bag - k_drawn;
+  MachineLetter bag_tiles[PEG_MAX_BAG + 1] = {0};
+  const int peeked = bag_peek_tiles(bag, bag_tiles);
+  if (peeked != n_bag) {
+    return false;
+  }
+  const int draw_idx = game_get_player_draw_index(game, on_turn);
+  MachineLetter actual_drawn[PEG_MAX_BAG + 1] = {0};
+  MachineLetter actual_bag_rem[PEG_MAX_BAG + 1] = {0};
+  if (draw_idx == 0) {
+    // Player with draw_idx 0 draws from the end of bag->letters.
+    for (int tile_idx = 0; tile_idx < n_bag_rem; tile_idx++) {
+      actual_bag_rem[tile_idx] = bag_tiles[tile_idx];
+    }
+    for (int tile_idx = 0; tile_idx < k_drawn; tile_idx++) {
+      actual_drawn[tile_idx] = bag_tiles[n_bag - 1 - tile_idx];
+    }
+  } else {
+    // Player with draw_idx 1 draws from the start of bag->letters.
+    for (int tile_idx = 0; tile_idx < k_drawn; tile_idx++) {
+      actual_drawn[tile_idx] = bag_tiles[tile_idx];
+    }
+    for (int tile_idx = 0; tile_idx < n_bag_rem; tile_idx++) {
+      actual_bag_rem[tile_idx] = bag_tiles[k_drawn + tile_idx];
+    }
+  }
+  // When >= 2 tiles remain in the bag, peg_nest_enum_splits always evaluated
+  // the ascending MachineLetter ordering; unsorted orderings must run
+  // peg_nested_play_actual.
+  for (int tile_idx = 1; tile_idx < n_bag_rem; tile_idx++) {
+    if (actual_bag_rem[tile_idx] < actual_bag_rem[tile_idx - 1]) {
+      return false;
+    }
+  }
+  // Drawn tiles go onto the unordered rack, so sort ascending to match
+  // peg_nest_enum_splits.
+  for (int tile_idx = 1; tile_idx < k_drawn; tile_idx++) {
+    const MachineLetter key = actual_drawn[tile_idx];
+    int insert_idx = tile_idx - 1;
+    while (insert_idx >= 0 && actual_drawn[insert_idx] > key) {
+      actual_drawn[insert_idx + 1] = actual_drawn[insert_idx];
+      insert_idx--;
+    }
+    actual_drawn[insert_idx + 1] = key;
+  }
+  const uint64_t target_key =
+      peg_pack_split_key(k_drawn, actual_drawn, n_bag_rem, actual_bag_rem);
+  int lo = 0;
+  int hi = n_splits - 1;
+  while (lo <= hi) {
+    const int mid = lo + (hi - lo) / 2;
+    const uint64_t mid_key = splits[mid].split_key;
+    if (mid_key == target_key) {
+      *out_value = splits[mid].mover_spread;
+      return true;
+    }
+    if (mid_key < target_key) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return false;
+}
+
+static int peg_inner_num_stages(const PegWorker *worker, int outer_fidelity) {
+  int n_stages =
+      worker->nested_n_cand_caps > 0 ? worker->nested_n_cand_caps : 1;
+  const int fidelity_stage_cap = outer_fidelity - 1;
+  if (fidelity_stage_cap >= 1 && fidelity_stage_cap < n_stages) {
+    n_stages = fidelity_stage_cap;
+  }
+  if (n_stages < 1) {
+    n_stages = 1;
+  }
+  return n_stages;
+}
+
+static PegHash128 peg_info_state_hash(const PegWorker *worker, const Game *game,
+                                      int on_turn, const uint8_t *unseen,
+                                      int ld_size, int depth,
+                                      int outer_fidelity, int n_stages) {
+  PegHash128 hash;
+  peg_hash128_init(&hash, 1ULL);
+  peg_hash128_board(&hash, game_get_board(game));
+  const Player *me = game_get_player(game, on_turn);
+  const Player *op = game_get_player(game, 1 - on_turn);
+  peg_hash128_rack(&hash, player_get_rack(me), ld_size);
+  peg_hash128_bytes(&hash, unseen, ld_size);
+  const int64_t spread = (int64_t)(player_get_score(me) - player_get_score(op));
+  peg_hash128_step(&hash, (uint64_t)spread);
+  const uint64_t meta1 =
+      ((uint64_t)(uint32_t)bag_get_letters(game_get_bag(game))) |
+      ((uint64_t)(uint32_t)game_get_consecutive_scoreless_turns(game) << 8) |
+      ((uint64_t)(uint32_t)game_get_game_end_reason(game) << 16) |
+      ((uint64_t)(uint32_t)on_turn << 24) |
+      ((uint64_t)(worker->first_win ? 1U : 0U) << 32);
+  peg_hash128_step(&hash, meta1);
+  const uint64_t meta2 = ((uint64_t)(uint32_t)depth) |
+                         ((uint64_t)(uint32_t)outer_fidelity << 16) |
+                         ((uint64_t)(uint32_t)n_stages << 32);
+  peg_hash128_step(&hash, meta2);
+  peg_hash128_finish(&hash);
+  return hash;
+}
+
+static bool peg_info_cache_lookup(PegNestedCache *cache, PegHash128 key,
+                                  const Game *game, int on_turn,
+                                  bool want_split, Move *out_choice,
+                                  int *out_n_stages, double *out_best_val,
+                                  bool *out_none, bool *out_split_hit,
+                                  double *out_split_val) {
+  const size_t bucket_idx =
+      (size_t)(key.h1 & (uint64_t)(cache->info_buckets - 1));
+  const size_t stripe_idx = bucket_idx & (PEG_NESTED_CACHE_STRIPES - 1);
+  const size_t base = bucket_idx * PEG_NESTED_CACHE_WAYS;
+  cpthread_mutex_lock(&cache->info_stripes[stripe_idx]);
+  for (int way_idx = 0; way_idx < PEG_NESTED_CACHE_WAYS; way_idx++) {
+    const PegInfoCacheEntry *entry = &cache->info_entries[base + way_idx];
+    if (entry->valid && entry->h1 == key.h1 && entry->h2 == key.h2) {
+      *out_choice = entry->choice;
+      *out_n_stages = entry->n_stages;
+      *out_best_val = entry->best_val;
+      *out_none = entry->none;
+      if (out_split_hit != NULL) {
+        *out_split_hit = false;
+        if (!entry->none && want_split && entry->splits != NULL &&
+            entry->n_splits > 0) {
+          *out_split_hit = peg_try_reuse_split(
+              game, on_turn, &entry->choice, entry->splits, entry->n_splits,
+              out_split_val);
+        }
+      }
+      cpthread_mutex_unlock(&cache->info_stripes[stripe_idx]);
+      return true;
+    }
+  }
+  cpthread_mutex_unlock(&cache->info_stripes[stripe_idx]);
+  return false;
+}
+
+static bool peg_info_cache_lookup_split(PegNestedCache *cache, PegHash128 key,
+                                        const Game *game, int on_turn,
+                                        const Move *choice,
+                                        double *out_split_val) {
+  const size_t bucket_idx =
+      (size_t)(key.h1 & (uint64_t)(cache->info_buckets - 1));
+  const size_t stripe_idx = bucket_idx & (PEG_NESTED_CACHE_STRIPES - 1);
+  const size_t base = bucket_idx * PEG_NESTED_CACHE_WAYS;
+  cpthread_mutex_lock(&cache->info_stripes[stripe_idx]);
+  for (int way_idx = 0; way_idx < PEG_NESTED_CACHE_WAYS; way_idx++) {
+    const PegInfoCacheEntry *entry = &cache->info_entries[base + way_idx];
+    if (entry->valid && entry->h1 == key.h1 && entry->h2 == key.h2) {
+      bool hit = false;
+      if (!entry->none && entry->splits != NULL && entry->n_splits > 0 &&
+          peg_move_eq(&entry->choice, choice)) {
+        hit = peg_try_reuse_split(game, on_turn, &entry->choice, entry->splits,
+                                  entry->n_splits, out_split_val);
+      }
+      cpthread_mutex_unlock(&cache->info_stripes[stripe_idx]);
+      return hit;
+    }
+  }
+  cpthread_mutex_unlock(&cache->info_stripes[stripe_idx]);
+  return false;
+}
+
+// Takes ownership of `splits` (caller must not free it after calling).
+static void peg_info_cache_store(PegNestedCache *cache, PegHash128 key,
+                                 const Move *choice, int n_stages,
+                                 double best_val, bool none,
+                                 PegSplitOutcome *splits, int n_splits) {
+  if (cache == NULL) {
+    free(splits);
+    return;
+  }
+  const size_t bucket_idx =
+      (size_t)(key.h1 & (uint64_t)(cache->info_buckets - 1));
+  const size_t stripe_idx = bucket_idx & (PEG_NESTED_CACHE_STRIPES - 1);
+  const size_t base = bucket_idx * PEG_NESTED_CACHE_WAYS;
+  cpthread_mutex_lock(&cache->info_stripes[stripe_idx]);
+  int target_way = -1;
+  for (int way_idx = 0; way_idx < PEG_NESTED_CACHE_WAYS; way_idx++) {
+    const PegInfoCacheEntry *entry = &cache->info_entries[base + way_idx];
+    if (entry->valid && entry->h1 == key.h1 && entry->h2 == key.h2) {
+      target_way = way_idx;
+      break;
+    }
+    if (!entry->valid && target_way < 0) {
+      target_way = way_idx;
+    }
+  }
+  if (target_way < 0) {
+    target_way = (int)(key.h2 & (PEG_NESTED_CACHE_WAYS - 1));
+  }
+  PegInfoCacheEntry *dst = &cache->info_entries[base + target_way];
+  free(dst->splits);
+  dst->h1 = key.h1;
+  dst->h2 = key.h2;
+  dst->best_val = best_val;
+  if (!none && choice != NULL) {
+    dst->choice = *choice;
+  } else {
+    memset(&dst->choice, 0, sizeof(dst->choice));
+  }
+  dst->splits = splits;
+  dst->n_splits = splits != NULL ? n_splits : 0;
+  dst->n_stages = n_stages;
+  dst->none = none;
+  dst->valid = true;
+  cpthread_mutex_unlock(&cache->info_stripes[stripe_idx]);
 }
 
 // ----- Nested pre-endgame lookahead (PegArgs.nested_enabled) ----------------
@@ -1968,10 +2547,24 @@ static int32_t peg_nested_endgame_value(PegWorker *worker, Game *game,
   if (plies < 1) {
     plies = 1;
   }
+  PegHash128 exact_key = {0, 0};
+  if (worker->nested_cache != NULL) {
+    exact_key = peg_exact_state_hash(worker, game, on_turn, plies,
+                                     /*depth=*/0, /*outer_fidelity=*/0,
+                                     /*is_endgame=*/true);
+    double cached = 0.0;
+    if (peg_exact_cache_lookup(worker->nested_cache, exact_key, &cached)) {
+      return (int32_t)cached;
+    }
+  }
   if (plies >= 2 && peg_prunes_words(game)) {
-    const KWG *leaf_kwg =
-        peg_prune_cache_get(worker->prune_cache, game, on_turn);
-    game_set_override_kwgs(game, leaf_kwg, NULL, DUAL_LEXICON_MODE_IGNORANT);
+    const KWG *effective_kwg = game_get_effective_kwg(game, on_turn);
+    const KWG *player_kwg = player_get_kwg(game_get_player(game, on_turn));
+    if (plies >= PEG_NESTED_REPRUNE_MIN_PLIES || effective_kwg == player_kwg) {
+      const KWG *leaf_kwg =
+          peg_prune_cache_get(worker->prune_cache, game, on_turn);
+      game_set_override_kwgs(game, leaf_kwg, NULL, DUAL_LEXICON_MODE_IGNORANT);
+    }
   }
   EndgameArgs ea;
   endgame_args_fill(
@@ -2009,7 +2602,11 @@ static int32_t peg_nested_endgame_value(PegWorker *worker, Game *game,
   const Player *op = game_get_player(game, 1 - on_turn);
   const int32_t lead =
       equity_to_int(player_get_score(me) - player_get_score(op));
-  return lead + eg_val; // on_turn is on move, so eg_val is its future delta
+  const int32_t total = lead + eg_val; // on_turn is on move
+  if (worker->nested_cache != NULL && !peg_nested_should_stop(worker, stop)) {
+    peg_exact_cache_store(worker->nested_cache, exact_key, (double)total);
+  }
+  return total;
 }
 
 // One inner-peg scenario as a pool work item: a (mover_drawn, bag_remaining)
@@ -2173,16 +2770,56 @@ static int peg_nested_stride_for_bag(const PegWorker *worker, int bag) {
   return 7;
 }
 
+// Branch-and-bound state shared across final-stage candidates of an inner
+// first-win cascade (see peg_inner_cascade_choose). Guarded by `mutex`.
+typedef struct PegNestCutoff {
+  cpthread_mutex_t mutex;
+  double best_val;
+  int best_cand_idx;
+  // Bit `cand_idx` is set once candidate `cand_idx` finishes (uncut or cut).
+  // When best_val == 1.0 and every lower index has its bit set, no candidate
+  // can beat or tie-break ahead of best_cand_idx and the loop can stop.
+  uint64_t done_mask;
+  PegSplitOutcome *best_splits;
+  int best_n_splits;
+} PegNestCutoff;
+
 // Expected (over the candidate's scenarios) on-turn value of playing `cand`.
-// Collects the scenarios as jobs, runs them across the pool (or inline when
-// there is no pool / a single scenario), and reduces the weighted average:
-// rounded to whole points for exact spreads, unrounded under first-win, where
-// the scenario values are -1, 0 and +1.
+// Collects the scenarios as jobs, runs them across the pool (or sequentially
+// with branch-and-bound when `cutoff != NULL`), and reduces the weighted
+// average: rounded to whole points for exact spreads, unrounded under
+// first-win, where the scenario values are in [-1.0, +1.0]. When `out_splits`
+// is non-NULL and the candidate completes uncut within the split cap, populates
+// a sorted array of its per-split outcomes (caller owns).
 static double peg_nested_cand_value(PegWorker *worker, const Game *parent_game,
                                     int mover_idx, const Move *cand,
                                     const uint8_t *unseen, int ld_size,
                                     int stage_fidelity, int depth,
-                                    int outer_fidelity, const PegStop *stop) {
+                                    int outer_fidelity, const PegStop *stop,
+                                    PegNestCutoff *cutoff, int cand_idx,
+                                    bool *was_cut, PegSplitOutcome **out_splits,
+                                    int *out_n_splits) {
+  if (was_cut != NULL) {
+    *was_cut = false;
+  }
+  if (out_splits != NULL) {
+    *out_splits = NULL;
+  }
+  if (out_n_splits != NULL) {
+    *out_n_splits = 0;
+  }
+  if (cutoff != NULL) {
+    cpthread_mutex_lock(&cutoff->mutex);
+    const double leader_val = cutoff->best_val;
+    const int leader_idx = cutoff->best_cand_idx;
+    cpthread_mutex_unlock(&cutoff->mutex);
+    if (leader_val == 1.0 && cand_idx > leader_idx) {
+      if (was_cut != NULL) {
+        *was_cut = true;
+      }
+      return PEG_NEST_CUT_SENTINEL;
+    }
+  }
   const int bag = bag_get_letters(game_get_bag(parent_game));
   const int tiles_played = move_get_tiles_played(cand);
   const int k_drawn = tiles_played < bag ? tiles_played : bag;
@@ -2217,34 +2854,104 @@ static double peg_nested_cand_value(PegWorker *worker, const Game *parent_game,
   MachineLetter bag_remaining[PEG_MAX_BAG + 1];
   peg_nest_enum_splits(&nc, 0, k_drawn, bag_rem, 1, mover_drawn, 0,
                        bag_remaining, 0);
-  if (worker->nest_pool != NULL && nc.n_jobs > 1) {
-    void **ptrs = malloc_or_die((size_t)nc.n_jobs * sizeof(void *));
-    for (int job_idx = 0; job_idx < nc.n_jobs; job_idx++) {
-      ptrs[job_idx] = &nc.jobs[job_idx];
-    }
-    // Re-entrant submit so a blocked worker only help-drains other re-entrant
-    // (inner) items. Every nesting level fans out -- the inner unseen is
-    // diverse even when the outer pool is uniform (the mover's leave joins it),
-    // so deep nesting is where most of the cores come from on few-candidate
-    // positions; the recursion depth bounds the submit nesting.
-    peg_pool_submit_and_wait_reentrant(worker->nest_pool,
-                                       peg_nest_scenario_worker_fn, ptrs,
-                                       nc.n_jobs, worker->nest_worker_idx);
-    free(ptrs);
-  } else {
-    for (int job_idx = 0; job_idx < nc.n_jobs; job_idx++) {
-      peg_nest_scenario_worker_fn(&nc.jobs[job_idx], worker->nest_worker_idx);
-    }
-  }
   int64_t weight_sum = 0;
   double value_weight = 0.0;
-  for (int job_idx = 0; job_idx < nc.n_jobs; job_idx++) {
-    weight_sum += nc.jobs[job_idx].weight;
-    value_weight +=
-        (double)nc.jobs[job_idx].weight * nc.jobs[job_idx].mover_spread;
+  bool cut = false;
+  if (cutoff != NULL) {
+    int64_t total_weight = 0;
+    for (int job_idx = 0; job_idx < nc.n_jobs; job_idx++) {
+      total_weight += nc.jobs[job_idx].weight;
+    }
+    weight_sum = total_weight;
+    int64_t remaining_weight = total_weight;
+    for (int job_idx = 0; job_idx < nc.n_jobs; job_idx++) {
+      if (peg_nested_should_stop(worker, stop)) {
+        cut = true;
+        break;
+      }
+      peg_nest_scenario_worker_fn(&nc.jobs[job_idx], worker->nest_worker_idx);
+      if (peg_nested_should_stop(worker, stop)) {
+        cut = true;
+        break;
+      }
+      const double mover_spread = nc.jobs[job_idx].mover_spread;
+      const int64_t job_weight = nc.jobs[job_idx].weight;
+      value_weight += (double)job_weight * mover_spread;
+      remaining_weight -= job_weight;
+      if (remaining_weight > 0) {
+        cpthread_mutex_lock(&cutoff->mutex);
+        const double leader_val = cutoff->best_val;
+        const int leader_idx = cutoff->best_cand_idx;
+        cpthread_mutex_unlock(&cutoff->mutex);
+        const bool need_strict = cand_idx > leader_idx;
+        const double max_avg =
+            (value_weight + (double)remaining_weight) / (double)total_weight;
+        // Under first-win + nested_score_actual every split outcome is in
+        // {-1, 0, +1} and total_weight <= PEG_NEST_STRICT_TIE_MAX_WEIGHT, so
+        // distinct averages differ by >= 1e-8 >> PEG_NEST_CUTOFF_EPS; when
+        // cand_idx > leader_idx a tie loses under strict `>` and can be cut
+        // immediately.
+        const bool strict_tie_cut =
+            need_strict && worker->nested_score_actual &&
+            total_weight <= PEG_NEST_STRICT_TIE_MAX_WEIGHT &&
+            max_avg <= leader_val + PEG_NEST_CUTOFF_EPS;
+        if ((need_strict && leader_val == 1.0 && mover_spread < 1.0) ||
+            (max_avg < leader_val - PEG_NEST_CUTOFF_EPS) || strict_tie_cut) {
+          cut = true;
+          break;
+        }
+      }
+    }
+  } else {
+    if (worker->nest_pool != NULL && nc.n_jobs > 1) {
+      void **ptrs = malloc_or_die((size_t)nc.n_jobs * sizeof(void *));
+      for (int job_idx = 0; job_idx < nc.n_jobs; job_idx++) {
+        ptrs[job_idx] = &nc.jobs[job_idx];
+      }
+      // Re-entrant submit so a blocked worker only help-drains other re-entrant
+      // (inner) items. Every nesting level fans out -- the inner unseen is
+      // diverse even when the outer pool is uniform (the mover's leave joins
+      // it), so deep nesting is where most of the cores come from on
+      // few-candidate positions; the recursion depth bounds the submit nesting.
+      peg_pool_submit_and_wait_reentrant(worker->nest_pool,
+                                         peg_nest_scenario_worker_fn, ptrs,
+                                         nc.n_jobs, worker->nest_worker_idx);
+      free(ptrs);
+    } else {
+      for (int job_idx = 0; job_idx < nc.n_jobs; job_idx++) {
+        peg_nest_scenario_worker_fn(&nc.jobs[job_idx], worker->nest_worker_idx);
+      }
+    }
+    for (int job_idx = 0; job_idx < nc.n_jobs; job_idx++) {
+      weight_sum += nc.jobs[job_idx].weight;
+      value_weight +=
+          (double)nc.jobs[job_idx].weight * nc.jobs[job_idx].mover_spread;
+    }
+  }
+  if (!cut && out_splits != NULL && out_n_splits != NULL && nc.n_jobs > 0 &&
+      nc.n_jobs <= PEG_INFO_MAX_STORED_SPLITS &&
+      !peg_nested_should_stop(worker, stop)) {
+    PegSplitOutcome *splits =
+        malloc_or_die((size_t)nc.n_jobs * sizeof(PegSplitOutcome));
+    for (int job_idx = 0; job_idx < nc.n_jobs; job_idx++) {
+      splits[job_idx].split_key = peg_pack_split_key(
+          nc.jobs[job_idx].k_drawn, nc.jobs[job_idx].mover_drawn,
+          nc.jobs[job_idx].n_bag_remaining, nc.jobs[job_idx].bag_remaining);
+      splits[job_idx].mover_spread = nc.jobs[job_idx].mover_spread;
+    }
+    qsort(splits, (size_t)nc.n_jobs, sizeof(PegSplitOutcome),
+          peg_split_outcome_cmp);
+    *out_splits = splits;
+    *out_n_splits = nc.n_jobs;
   }
   free(nc.jobs);
   peg_nest_release(worker, tframe);
+  if (cut) {
+    if (was_cut != NULL) {
+      *was_cut = true;
+    }
+    return PEG_NEST_CUT_SENTINEL;
+  }
   if (weight_sum == 0) {
     return peg_nested_result(
         worker, peg_nested_floor(worker, parent_game, mover_idx, stop));
@@ -2488,6 +3195,16 @@ static double peg_nested_best_reply(PegWorker *worker, Game *game,
                                     int stage_fidelity, int depth,
                                     int outer_fidelity, const PegStop *stop) {
   const int on_turn = game_get_player_on_turn_index(game);
+  PegHash128 exact_key = {0, 0};
+  if (worker->nested_cache != NULL) {
+    exact_key = peg_exact_state_hash(worker, game, on_turn, stage_fidelity,
+                                     depth, outer_fidelity,
+                                     /*is_endgame=*/false);
+    double cached = 0.0;
+    if (peg_exact_cache_lookup(worker->nested_cache, exact_key, &cached)) {
+      return cached;
+    }
+  }
   PegNestFrame *list_frame = peg_nest_acquire(worker);
   if (list_frame->moves == NULL) {
     list_frame->moves = move_list_create(PEG_NEST_CAND_LIST_CAP);
@@ -2531,7 +3248,13 @@ static double peg_nested_best_reply(PegWorker *worker, Game *game,
   peg_nest_release(worker, list_frame);
   // Under first-win, which winning reply finished first depends on the threads;
   // that one won does not.
-  return worker->first_win && search.best > 0 ? 1.0 : search.best;
+  const double result =
+      worker->first_win && search.best > 0 ? 1.0 : search.best;
+  if (worker->nested_cache != NULL && search.any &&
+      !peg_nested_should_stop(worker, stop)) {
+    peg_exact_cache_store(worker->nested_cache, exact_key, result);
+  }
+  return result;
 }
 
 // One cascade stage's scoring of its candidates (see peg_inner_cascade).
@@ -2546,6 +3269,10 @@ typedef struct PegNestStage {
   int stage_fidelity;
   int depth;
   int outer_fidelity;
+  PegNestCutoff *cutoff; // non-NULL on final first-win stage (cand_idx >= 1)
+  PegSplitOutcome **splits; // optional per-cand split capture (non-cutoff)
+  int *n_splits;
+  bool capture_splits; // capture winning splits on cutoff stage
 } PegNestStage;
 
 static void peg_nest_stage_item_fn(PegNestLoop *loop, PegWorker *worker,
@@ -2556,7 +3283,54 @@ static void peg_nest_stage_item_fn(PegNestLoop *loop, PegWorker *worker,
   stage->val[cand_idx] = peg_nested_cand_value(
       worker, stage->game, stage->on_turn, cand, stage->unseen, stage->ld_size,
       stage->stage_fidelity, stage->depth, stage->outer_fidelity,
-      &loop->item_stop);
+      &loop->item_stop, /*cutoff=*/NULL, cand_idx, /*was_cut=*/NULL,
+      stage->splits != NULL ? &stage->splits[cand_idx] : NULL,
+      stage->n_splits != NULL ? &stage->n_splits[cand_idx] : NULL);
+}
+
+static void peg_nest_stage_cutoff_item_fn(PegNestLoop *loop, PegWorker *worker,
+                                          int item_idx) {
+  const PegNestStage *stage = (const PegNestStage *)loop->data;
+  const int cand_idx = item_idx + 1;
+  const Move *cand =
+      move_list_get_move(stage->cand_moves, stage->idx[cand_idx]);
+  PegNestCutoff *cutoff = stage->cutoff;
+  bool was_cut = false;
+  PegSplitOutcome *cand_splits = NULL;
+  int cand_n_splits = 0;
+  const bool capture_splits = stage->capture_splits;
+  const double cand_val = peg_nested_cand_value(
+      worker, stage->game, stage->on_turn, cand, stage->unseen, stage->ld_size,
+      stage->stage_fidelity, stage->depth, stage->outer_fidelity,
+      &loop->item_stop, cutoff, cand_idx, &was_cut,
+      capture_splits ? &cand_splits : NULL,
+      capture_splits ? &cand_n_splits : NULL);
+  cpthread_mutex_lock(&cutoff->mutex);
+  if (!was_cut && !peg_nested_should_stop(worker, &loop->item_stop)) {
+    stage->val[cand_idx] = cand_val;
+    const bool beats = cand_idx > cutoff->best_cand_idx
+                           ? cand_val > cutoff->best_val
+                           : cand_val >= cutoff->best_val;
+    if (beats) {
+      cutoff->best_val = cand_val;
+      cutoff->best_cand_idx = cand_idx;
+      free(cutoff->best_splits);
+      cutoff->best_splits = cand_splits;
+      cutoff->best_n_splits = cand_n_splits;
+      cand_splits = NULL;
+    }
+  }
+  cutoff->done_mask |= (1ULL << cand_idx);
+  if (cutoff->best_val == 1.0) {
+    const uint64_t lower_mask =
+        cutoff->best_cand_idx == 0 ? 0ULL
+                                   : ((1ULL << cutoff->best_cand_idx) - 1ULL);
+    if ((cutoff->done_mask & lower_mask) == lower_mask) {
+      atomic_store(&loop->finished, true);
+    }
+  }
+  cpthread_mutex_unlock(&cutoff->mutex);
+  free(cand_splits);
 }
 
 // Staged cascade over the on-turn player's candidates: seed the field by static
@@ -2567,11 +3341,20 @@ static void peg_nest_stage_item_fn(PegNestLoop *loop, PegWorker *worker,
 // Returns false when it has no candidate (the caller takes the greedy floor).
 // Otherwise *choice is the chosen play, *n_stages_out the stage count
 // peg_nested_play_actual uses, and *best_val the choice's value over the
-// player's own scenarios.
+// player's own scenarios. When out_splits is non-NULL, also hands back the
+// winning choice's final-stage per-split outcomes (caller owns).
 static bool peg_inner_cascade_choose(PegWorker *worker, Game *game, int depth,
                                      int outer_fidelity, const PegStop *stop,
                                      Move *choice, int *n_stages_out,
-                                     double *best_val) {
+                                     double *best_val,
+                                     PegSplitOutcome **out_splits,
+                                     int *out_n_splits) {
+  if (out_splits != NULL) {
+    *out_splits = NULL;
+  }
+  if (out_n_splits != NULL) {
+    *out_n_splits = 0;
+  }
   const int on_turn = game_get_player_on_turn_index(game);
   // The candidate list is read across the stage loop (which submits + waits per
   // candidate), so it is held on its own frame for the cascade's lifetime.
@@ -2636,19 +3419,80 @@ static bool peg_inner_cascade_choose(PegWorker *worker, Game *game, int depth,
   // outer stages (2-ply) thus run a single cheap inner stage; the inner peg
   // only deepens as the outer cascade does, keeping early outer stages
   // affordable.
-  int n_stages = n_sched > 0 ? n_sched : 1;
-  const int fidelity_stage_cap = outer_fidelity - 1;
-  if (fidelity_stage_cap >= 1 && fidelity_stage_cap < n_stages) {
-    n_stages = fidelity_stage_cap;
-  }
-  if (n_stages < 1) {
-    n_stages = 1;
-  }
+  const int n_stages = peg_inner_num_stages(worker, outer_fidelity);
+  PegSplitOutcome *final_splits = NULL;
+  int final_n_splits = 0;
+  const bool want_splits = out_splits != NULL && out_n_splits != NULL;
   for (int stage_idx = 0; stage_idx < n_stages; stage_idx++) {
     if (stage_idx > 0 && peg_nested_should_stop(worker, stop)) {
       break;
     }
     const int stage_fidelity = 2 + stage_idx; // rising endgame fidelity / stage
+    const bool is_final_stage = stage_idx == n_stages - 1;
+    if (is_final_stage && worker->first_win && field_n > 0) {
+      // Evaluate cand_idx = 0 first (fanning out its splits across nest_pool)
+      // to establish (best_val, best_cand_idx = 0). If it hits 1.0, no later
+      // candidate can beat 1.0 under strict `>`.
+      const Move *cand0 = move_list_get_move(cand_moves, idx[0]);
+      PegSplitOutcome *cand0_splits = NULL;
+      int cand0_n_splits = 0;
+      val[0] = peg_nested_cand_value(
+          worker, game, on_turn, cand0, unseen, ld_size, stage_fidelity, depth,
+          outer_fidelity, stop, /*cutoff=*/NULL, /*cand_idx=*/0,
+          /*was_cut=*/NULL, want_splits ? &cand0_splits : NULL,
+          want_splits ? &cand0_n_splits : NULL);
+      if (val[0] == 1.0 || field_n == 1 ||
+          peg_nested_should_stop(worker, stop)) {
+        final_splits = cand0_splits;
+        final_n_splits = cand0_n_splits;
+        field_n = 1;
+        break;
+      }
+      for (int cand_idx = 1; cand_idx < field_n; cand_idx++) {
+        val[cand_idx] = PEG_NEST_CUT_SENTINEL;
+      }
+      PegNestCutoff cutoff = {
+          .best_val = val[0],
+          .best_cand_idx = 0,
+          .done_mask = 1ULL,
+          .best_splits = cand0_splits,
+          .best_n_splits = cand0_n_splits,
+      };
+      cpthread_mutex_init(&cutoff.mutex);
+      PegNestStage stage = {
+          .game = game,
+          .on_turn = on_turn,
+          .cand_moves = cand_moves,
+          .idx = idx,
+          .val = val,
+          .unseen = unseen,
+          .ld_size = ld_size,
+          .stage_fidelity = stage_fidelity,
+          .depth = depth,
+          .outer_fidelity = outer_fidelity,
+          .cutoff = &cutoff,
+          .splits = NULL,
+          .n_splits = NULL,
+          .capture_splits = want_splits,
+      };
+      (void)peg_nest_loop_run(peg_nest_stage_cutoff_item_fn, &stage, worker,
+                              field_n - 1, /*reentrant=*/true, stop);
+      const int winner = cutoff.best_cand_idx;
+      idx[0] = idx[winner];
+      val[0] = cutoff.best_val;
+      final_splits = cutoff.best_splits;
+      final_n_splits = cutoff.best_n_splits;
+      field_n = 1;
+      break;
+    }
+    PegSplitOutcome *stage_splits[PEG_NEST_FIELD_MAX];
+    int stage_n_splits[PEG_NEST_FIELD_MAX];
+    const bool capture_stage_splits = is_final_stage && want_splits;
+    if (capture_stage_splits) {
+      memset(stage_splits, 0, sizeof(stage_splits));
+      memset(stage_n_splits, 0, sizeof(stage_n_splits));
+    }
+    const int orig_field_n = field_n;
     PegNestStage stage = {
         .game = game,
         .on_turn = on_turn,
@@ -2660,6 +3504,10 @@ static bool peg_inner_cascade_choose(PegWorker *worker, Game *game, int depth,
         .stage_fidelity = stage_fidelity,
         .depth = depth,
         .outer_fidelity = outer_fidelity,
+        .cutoff = NULL,
+        .splits = capture_stage_splits ? stage_splits : NULL,
+        .n_splits = capture_stage_splits ? stage_n_splits : NULL,
+        .capture_splits = false,
     };
     field_n = peg_nest_loop_run(peg_nest_stage_item_fn, &stage, worker, field_n,
                                 /*reentrant=*/true, stop);
@@ -2678,6 +3526,24 @@ static bool peg_inner_cascade_choose(PegWorker *worker, Game *game, int depth,
         const double tmp_val = val[sel_idx];
         val[sel_idx] = val[best_idx];
         val[best_idx] = tmp_val;
+        if (capture_stage_splits) {
+          PegSplitOutcome *tmp_splits = stage_splits[sel_idx];
+          stage_splits[sel_idx] = stage_splits[best_idx];
+          stage_splits[best_idx] = tmp_splits;
+          const int tmp_n = stage_n_splits[sel_idx];
+          stage_n_splits[sel_idx] = stage_n_splits[best_idx];
+          stage_n_splits[best_idx] = tmp_n;
+        }
+      }
+    }
+    if (capture_stage_splits) {
+      if (field_n > 0) {
+        final_splits = stage_splits[0];
+        final_n_splits = stage_n_splits[0];
+        stage_splits[0] = NULL;
+      }
+      for (int cand_idx = 0; cand_idx < orig_field_n; cand_idx++) {
+        free(stage_splits[cand_idx]);
       }
     }
     if (stage_idx + 1 < n_stages) {
@@ -2693,7 +3559,13 @@ static bool peg_inner_cascade_choose(PegWorker *worker, Game *game, int depth,
     *n_stages_out = n_stages;
     *best_val = val[0];
     chose = true;
+    if (want_splits) {
+      *out_splits = final_splits;
+      *out_n_splits = final_n_splits;
+      final_splits = NULL;
+    }
   }
+  free(final_splits);
   peg_nest_release(worker, cframe);
   return chose;
 }
@@ -2701,21 +3573,68 @@ static bool peg_inner_cascade_choose(PegWorker *worker, Game *game, int depth,
 static double peg_inner_cascade(PegWorker *worker, Game *game, int depth,
                                 int outer_fidelity, const PegStop *stop) {
   const int on_turn = game_get_player_on_turn_index(game);
+  const bool use_cache = worker->nested_cache != NULL;
   Move choice;
   int n_stages = 0;
   double best_val = 0.0;
-  if (!peg_inner_cascade_choose(worker, game, depth, outer_fidelity, stop,
-                                &choice, &n_stages, &best_val)) {
+  bool none = false;
+  bool split_hit = false;
+  double split_val = 0.0;
+  PegHash128 info_key = {0, 0};
+  if (use_cache) {
+    uint8_t unseen[MAX_ALPHABET_SIZE];
+    const int ld_size = ld_get_size(game_get_ld(game));
+    peg_compute_unseen(game, on_turn, unseen);
+    const int n_stages_expected = peg_inner_num_stages(worker, outer_fidelity);
+    info_key = peg_info_state_hash(worker, game, on_turn, unseen, ld_size,
+                                   depth, outer_fidelity, n_stages_expected);
+    if (peg_info_cache_lookup(worker->nested_cache, info_key, game, on_turn,
+                              worker->nested_score_actual, &choice, &n_stages,
+                              &best_val, &none, &split_hit, &split_val)) {
+      if (none) {
+        return peg_nested_result(worker,
+                                 peg_nested_floor(worker, game, on_turn, stop));
+      }
+      if (!worker->nested_score_actual) {
+        return best_val;
+      }
+      if (split_hit) {
+        return split_val;
+      }
+      return peg_nested_play_actual(worker, game, &choice, 1 + n_stages, depth,
+                                    outer_fidelity, stop);
+    }
+  }
+  PegSplitOutcome *splits = NULL;
+  int n_splits = 0;
+  none = !peg_inner_cascade_choose(worker, game, depth, outer_fidelity, stop,
+                                   &choice, &n_stages, &best_val,
+                                   use_cache ? &splits : NULL,
+                                   use_cache ? &n_splits : NULL);
+  const bool stopped = peg_nested_should_stop(worker, stop);
+  if (!none && !stopped && worker->nested_score_actual && splits != NULL &&
+      n_splits > 0) {
+    split_hit = peg_try_reuse_split(game, on_turn, &choice, splits, n_splits,
+                                    &split_val);
+  }
+  if (use_cache && !stopped) {
+    peg_info_cache_store(worker->nested_cache, info_key, &choice, n_stages,
+                         best_val, none, splits, n_splits);
+    splits = NULL;
+  }
+  free(splits);
+  if (none) {
     return peg_nested_result(worker,
                              peg_nested_floor(worker, game, on_turn, stop));
   }
-  if (worker->nested_score_actual) {
-    // The choice was made from what this player can see; its value is what it
-    // does on the scenario at hand.
-    return peg_nested_play_actual(worker, game, &choice, 1 + n_stages, depth,
-                                  outer_fidelity, stop);
+  if (!worker->nested_score_actual) {
+    return best_val;
   }
-  return best_val;
+  if (split_hit) {
+    return split_val;
+  }
+  return peg_nested_play_actual(worker, game, &choice, 1 + n_stages, depth,
+                                outer_fidelity, stop);
 }
 
 // The opponent's nested reply at the root of a candidate's scenarios. Its
@@ -2787,6 +3706,11 @@ static double peg_hoisted_reply(PegWorker *worker, PegChoiceCache *cache,
   double best_val = 0.0;
   bool none = false;
   bool have = false;
+  bool has_info_key = false;
+  PegHash128 info_key = {0, 0};
+  bool split_hit = false;
+  double split_val = 0.0;
+  const bool use_cache = worker->nested_cache != NULL;
   cpthread_mutex_lock(&cache->mutex);
   PegChoiceEntry *entry = peg_choice_find(cache, letters, n_letters);
   bool owner = false;
@@ -2799,6 +3723,8 @@ static double peg_hoisted_reply(PegWorker *worker, PegChoiceCache *cache,
       n_stages = entry->n_stages;
       best_val = entry->best_val;
       none = entry->none;
+      info_key = entry->info_key;
+      has_info_key = entry->has_info_key;
       have = true;
     } else {
       entry->state = PEG_CHOICE_COMPUTING;
@@ -2808,8 +3734,40 @@ static double peg_hoisted_reply(PegWorker *worker, PegChoiceCache *cache,
   cpthread_mutex_unlock(&cache->mutex);
   if (!have) {
     atomic_fetch_add(worker->n_shared_nested_choices, 1);
-    none = !peg_inner_cascade_choose(worker, game, depth, outer_fidelity, stop,
-                                     &choice, &n_stages, &best_val);
+    bool info_hit = false;
+    if (use_cache) {
+      uint8_t unseen[MAX_ALPHABET_SIZE];
+      peg_compute_unseen(game, on_turn, unseen);
+      const int n_stages_expected =
+          peg_inner_num_stages(worker, outer_fidelity);
+      info_key = peg_info_state_hash(worker, game, on_turn, unseen, ld_size,
+                                     depth, outer_fidelity, n_stages_expected);
+      has_info_key = true;
+      info_hit = peg_info_cache_lookup(
+          worker->nested_cache, info_key, game, on_turn,
+          worker->nested_score_actual, &choice, &n_stages, &best_val, &none,
+          &split_hit, &split_val);
+    }
+    if (!info_hit) {
+      PegSplitOutcome *splits = NULL;
+      int n_splits = 0;
+      none = !peg_inner_cascade_choose(worker, game, depth, outer_fidelity,
+                                       stop, &choice, &n_stages, &best_val,
+                                       use_cache ? &splits : NULL,
+                                       use_cache ? &n_splits : NULL);
+      const bool stopped = peg_nested_should_stop(worker, stop);
+      if (!none && !stopped && worker->nested_score_actual && splits != NULL &&
+          n_splits > 0) {
+        split_hit = peg_try_reuse_split(game, on_turn, &choice, splits,
+                                        n_splits, &split_val);
+      }
+      if (use_cache && !stopped) {
+        peg_info_cache_store(worker->nested_cache, info_key, &choice, n_stages,
+                             best_val, none, splits, n_splits);
+        splits = NULL;
+      }
+      free(splits);
+    }
     if (owner) {
       const bool stopped = peg_nested_should_stop(worker, stop);
       cpthread_mutex_lock(&cache->mutex);
@@ -2821,10 +3779,16 @@ static double peg_hoisted_reply(PegWorker *worker, PegChoiceCache *cache,
         entry->n_stages = n_stages;
         entry->best_val = best_val;
         entry->none = none;
+        entry->info_key = info_key;
+        entry->has_info_key = has_info_key;
       }
       cpthread_cond_broadcast(&cache->cond);
       cpthread_mutex_unlock(&cache->mutex);
     }
+  } else if (!none && worker->nested_score_actual && use_cache &&
+             has_info_key) {
+    split_hit = peg_info_cache_lookup_split(worker->nested_cache, info_key,
+                                            game, on_turn, &choice, &split_val);
   }
   if (none) {
     return peg_nested_result(worker,
@@ -2832,6 +3796,9 @@ static double peg_hoisted_reply(PegWorker *worker, PegChoiceCache *cache,
   }
   if (!worker->nested_score_actual) {
     return best_val;
+  }
+  if (split_hit) {
+    return split_val;
   }
   return peg_nested_play_actual(worker, game, &choice, 1 + n_stages, depth,
                                 outer_fidelity, stop);
@@ -5101,8 +6068,11 @@ void peg_solve(const PegArgs *args, PegResult *out, ErrorStack *error_stack) {
                                                      n_scratch, max_tables);
   shared_eg_tt.zero_threads = n_threads;
   shared_eg_tt.owned = args->shared_endgame_tt == NULL;
-  // One prune cache shared by every worker (cross-worker board reuse).
+  // One prune cache shared by every worker (cross-worker board reuse), plus
+  // shared nested memoization caches when nested lookahead is enabled.
   PegPruneCache *prune_cache = peg_prune_cache_create();
+  PegNestedCache *nested_cache =
+      args->nested_enabled ? peg_nested_cache_create() : NULL;
   atomic_int n_lends;
   atomic_init(&n_lends, 0);
   atomic_int n_shared_nested_choices;
@@ -5119,6 +6089,7 @@ void peg_solve(const PegArgs *args, PegResult *out, ErrorStack *error_stack) {
     workers[worker_idx].eg_tt = args->shared_endgame_tt;
     workers[worker_idx].shared_eg_tt = &shared_eg_tt;
     workers[worker_idx].prune_cache = prune_cache;
+    workers[worker_idx].nested_cache = nested_cache;
     workers[worker_idx].disable_best_reply_shortcuts =
         args->disable_best_reply_shortcuts;
     workers[worker_idx].first_win = args->first_win;
@@ -5809,6 +6780,7 @@ void peg_solve(const PegArgs *args, PegResult *out, ErrorStack *error_stack) {
   }
   // Safe now that every worker's scratch game (which referenced cached KWGs via
   // its override pointer) has been destroyed.
+  peg_nested_cache_destroy(nested_cache);
   peg_prune_cache_destroy(prune_cache);
   if (pool) {
     peg_pool_destroy(pool);

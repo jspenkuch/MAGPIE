@@ -76,8 +76,29 @@ enum {
   PEG_NEST_FIELD_MAX = 64,
   // Slot capacity of the per-solve leaf-prune cache. Distinct post-candidate
   // boards reaching an exact leaf are bounded by the candidate field (a few
-  // hundred), so this is never approached in practice.
+  // hundred), so this is never approached in practice unless deep nesting
+  // explores many boards; cap inserts at 3/4 load so probes stay short before
+  // atomic saturation falls back to parent_kwg in O(1).
   PEG_PRUNE_CACHE_CAPACITY = 1 << 14,
+  PEG_PRUNE_CACHE_MAX_COUNT = (PEG_PRUNE_CACHE_CAPACITY * 3) / 4,
+  // Minimum endgame depth in peg_nested_endgame_value to build a per-reply
+  // pruned KWG when the game already carries an override pruned KWG: 2-3 ply
+  // single-use opponent replies do not amortize building a fresh GADDAG.
+  PEG_NESTED_REPRUNE_MIN_PLIES = 4,
+  // Fixed-size sharded nested caches (PegNestedCache in peg.c):
+  // - Exact-state cache (peg_nested_best_reply & peg_nested_endgame_value):
+  //   32,768 buckets x 2 ways = 65,536 slots across 64 mutex stripes.
+  // - Info-state cache (peg_inner_cascade & peg_hoisted_reply):
+  //   8,192 buckets x 2 ways = 16,384 slots across 64 mutex stripes.
+  PEG_NESTED_CACHE_WAYS = 2,
+  PEG_NESTED_CACHE_STRIPES = 64,
+  PEG_EXACT_CACHE_BUCKETS = 1 << 15,
+  PEG_EXACT_CACHE_BUCKETS_BOUNDED = 1 << 12,
+  PEG_INFO_CACHE_BUCKETS = 1 << 13,
+  PEG_INFO_CACHE_BUCKETS_BOUNDED = 1 << 10,
+  // Max per-split outcomes stored on one info-state entry (covers all 1-in-bag
+  // <= 8 and 2-in-bag <= 72 splits with headroom for sampled 3-in-bag).
+  PEG_INFO_MAX_STORED_SPLITS = 256,
 };
 
 // Live-view (PegPoll) fixed capacities sizing the pollable snapshot's arrays.
