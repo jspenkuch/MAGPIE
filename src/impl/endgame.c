@@ -284,6 +284,12 @@ struct EndgameCtx {
   // Lazily initialized on first use; reset via game_copy on subsequent uses.
   Game *ext_game;
 
+  // Reusable scratch buffers for compute_initial_stuck_fraction (avoid per-leaf
+  // game_duplicate + move_list_create_small + destroy churn).
+  Game *stuck_scratch_game;
+  const LetterDistribution *stuck_scratch_ld;
+  MoveList *stuck_scratch_ml;
+
   // Persistent worker pool (reused across solves).
   // workers_ld tracks the LD the pool was allocated against; if it changes
   // (e.g., different lexicon), the pool is destroyed and rebuilt to avoid
@@ -749,9 +755,10 @@ void pvline_extend_from_tt(PVLine *pv_line, Game *game_copy,
   small_move_list_destroy(move_list);
 }
 
-// TT depth stored for entries whose proof contains no heuristic leaf; it
-// satisfies every depth check, and 63 is the largest the entry can hold.
-enum { TT_PURE_DEPTH = 63 };
+// Pure entries set TT_PURE_BIT and store their actual search depth in the low
+// 5 bits (TT_PURE_DEPTH_MASK), so MAX_SEARCH_DEPTH must fit in those 5 bits.
+static_assert(MAX_SEARCH_DEPTH <= TT_PURE_DEPTH_MASK,
+              "MAX_SEARCH_DEPTH must fit below TT_PURE_BIT");
 
 static bool iterative_deepening_should_stop(EndgameCtx *solver);
 static bool check_depth_deadline(EndgameCtxWorker *worker);
@@ -1018,18 +1025,30 @@ static float compute_opp_stuck_fraction(
 }
 
 // Compute the initial stuck-tile fraction for the opponent at the root.
-// Duplicates the game to avoid modifying the original.
-static float compute_initial_stuck_fraction(const EndgameCtx *solver,
+// Copies into reusable scratch buffers to avoid modifying the original game or
+// allocating per leaf solve.
+static float compute_initial_stuck_fraction(EndgameCtx *solver,
                                             const Game *game) {
-  int opp_idx = 1 - solver->solving_player;
-  Game *root_game = game_duplicate(game);
-  MoveList *tmp_ml = move_list_create_small(ENDGAME_MOVELIST_INITIAL_CAPACITY);
-  float frac = compute_opp_stuck_fraction(
-      root_game, tmp_ml, solver_get_pruned_kwg(solver, opp_idx), opp_idx, NULL,
-      NULL, NULL, 0, NULL, NULL, 0, NULL, NULL);
-  small_move_list_destroy(tmp_ml);
-  game_destroy(root_game);
-  return frac;
+  const int opp_idx = 1 - solver->solving_player;
+  const LetterDistribution *ld = game_get_ld(game);
+  if (solver->stuck_scratch_game == NULL) {
+    solver->stuck_scratch_game = game_duplicate(game);
+    solver->stuck_scratch_ld = ld;
+  } else if (solver->stuck_scratch_ld != ld) {
+    game_destroy(solver->stuck_scratch_game);
+    solver->stuck_scratch_game = game_duplicate(game);
+    solver->stuck_scratch_ld = ld;
+  } else {
+    game_copy(solver->stuck_scratch_game, game);
+  }
+  if (solver->stuck_scratch_ml == NULL) {
+    solver->stuck_scratch_ml =
+        move_list_create_small(ENDGAME_MOVELIST_INITIAL_CAPACITY);
+  }
+  return compute_opp_stuck_fraction(
+      solver->stuck_scratch_game, solver->stuck_scratch_ml,
+      solver_get_pruned_kwg(solver, opp_idx), opp_idx, NULL, NULL, NULL, 0,
+      NULL, NULL, 0, NULL, NULL);
 }
 
 void endgame_ctx_reset(EndgameCtx *es, EndgameResults *results,
@@ -1229,7 +1248,9 @@ void endgame_ctx_reset(EndgameCtx *es, EndgameResults *results,
   if (es->results) {
     endgame_results_lock(es->results, ENDGAME_RESULT_DISPLAY);
     endgame_results_reset(es->results);
-    endgame_results_set_start_game(es->results, endgame_args->game);
+    if (endgame_args->enable_pv_display) {
+      endgame_results_set_start_game(es->results, endgame_args->game);
+    }
     endgame_results_set_pvline_extend_args(es->results, es->transposition_table,
                                            es->solving_player,
                                            es->requested_plies);
@@ -1485,6 +1506,8 @@ void endgame_ctx_destroy(EndgameCtx *ctx) {
   kwg_destroy(ctx->pruned_kwgs[0]);
   kwg_destroy(ctx->pruned_kwgs[1]);
   game_destroy(ctx->ext_game);
+  game_destroy(ctx->stuck_scratch_game);
+  small_move_list_destroy(ctx->stuck_scratch_ml);
   free(ctx->root_sweep_moves);
   free(ctx);
 }
@@ -1576,7 +1599,9 @@ static void endgame_ctx_reset_worker(EndgameCtxWorker *worker,
   game_set_endgame_solving_mode(worker->game_copy);
   arena_reset(worker->small_move_arena);
   configure_worker_path_lists(worker, solver);
-  memset(worker->move_undos, 0, sizeof(worker->move_undos));
+  // move_undos is zeroed once at worker creation; every incremental play path
+  // calls move_undo_reset before using a slot, so skipping a 1.89 MB memset
+  // here avoids per-leaf setup churn.
   worker->num_played_moves = 0;
   worker->first_deferred_move = 0;
   memset(worker->occupancy_valid, 0, sizeof(worker->occupancy_valid));
@@ -3840,21 +3865,18 @@ static int32_t negamax_greedy_leaf_playout(EndgameCtxWorker *worker,
   }
 
   // Store greedy playout result in TT at depth 0.
-  // Only store if no deeper entry exists (prefer deeper negamax results).
+  // Only store if no deeper or pure entry exists (prefer deeper negamax
+  // results).
   if (worker->solver->transposition_table_optim) {
     const uint64_t leaf_key = leaf_tt_key(worker, node_key);
-    TTEntry existing = transposition_table_lookup(
-        worker->solver->transposition_table, leaf_key);
-    if (!ttentry_valid(existing) || ttentry_depth(existing) == 0) {
-      int32_t greedy_result =
-          (on_turn_idx == solving_player) ? greedy_spread : -greedy_spread;
-      int16_t tt_score = (int16_t)(greedy_result - on_turn_spread);
-      TTEntry entry_to_store = {.score = tt_score,
-                                .flag_and_depth = (TT_EXACT << 6),
-                                .tiny_move = INVALID_TINY_MOVE};
-      transposition_table_store(worker->solver->transposition_table, leaf_key,
-                                entry_to_store);
-    }
+    const int32_t greedy_result =
+        (on_turn_idx == solving_player) ? greedy_spread : -greedy_spread;
+    const int16_t tt_score = (int16_t)(greedy_result - on_turn_spread);
+    const TTEntry entry_to_store = {.score = tt_score,
+                                    .flag_and_depth = (TT_EXACT << 6),
+                                    .tiny_move = INVALID_TINY_MOVE};
+    transposition_table_store_prefer_deeper(worker->solver->transposition_table,
+                                            leaf_key, entry_to_store);
   }
 
   // Convert from solving_player's perspective to on_turn perspective
@@ -3898,11 +3920,13 @@ static void negamax_tt_store(const EndgameCtxWorker *worker, uint64_t node_key,
   } else {
     flag = TT_EXACT;
   }
-  entry_to_store.flag_and_depth =
-      (flag << 6) + (uint8_t)(pure ? TT_PURE_DEPTH : depth);
+  const uint8_t stored_depth =
+      pure ? (uint8_t)(TT_PURE_BIT | ((uint8_t)depth & TT_PURE_DEPTH_MASK))
+           : (uint8_t)depth;
+  entry_to_store.flag_and_depth = (uint8_t)((flag << 6) | stored_depth);
   entry_to_store.tiny_move = best_tiny_move;
-  transposition_table_store(worker->solver->transposition_table, node_key,
-                            entry_to_store);
+  transposition_table_store_prefer_deeper(worker->solver->transposition_table,
+                                          node_key, entry_to_store);
 }
 
 // Sorts moves by estimated value, highest first, keeping the order of moves
@@ -4308,7 +4332,7 @@ static inline bool leaf_child_table_value(const EndgameCtxWorker *worker,
   if (!ttentry_valid(tt_entry)) {
     return false;
   }
-  const bool pure = ttentry_depth(tt_entry) == TT_PURE_DEPTH;
+  const bool pure = ttentry_is_pure(tt_entry);
   if (ttentry_depth(tt_entry) > 0 && !pure) {
     // A deeper search's value: the leaf takes only its move.
     return false;
@@ -4480,12 +4504,13 @@ int32_t abdada_negamax(EndgameCtxWorker *worker, uint64_t node_key, int depth,
     // node holds a deeper search's value, and which of those a search meets
     // depends on what other threads stored first, so only its move is used. A
     // pure entry is the game's value at any depth.
+    const bool entry_pure = ttentry_is_pure(tt_entry);
     if (ttentry_valid(tt_entry) && ttentry_depth(tt_entry) > (uint8_t)depth &&
-        ttentry_depth(tt_entry) != TT_PURE_DEPTH) {
+        !entry_pure) {
       tt_move = ttentry_move(tt_entry);
     } else if (ttentry_valid(tt_entry) &&
-               ttentry_depth(tt_entry) >= (uint8_t)depth) {
-      if (ttentry_depth(tt_entry) != TT_PURE_DEPTH) {
+               (entry_pure || ttentry_depth(tt_entry) >= (uint8_t)depth)) {
+      if (!entry_pure) {
         worker->impure_events++;
       }
       int16_t score = ttentry_score(tt_entry);

@@ -3,27 +3,35 @@
 #include "../compat/cpthread.h"
 #include "../compat/cpthread_defs.h"
 #include "../compat/ctime.h"
+#include "../compat/memory_info.h"
 #include "../def/equity_defs.h"
 #include "../def/game_defs.h"
 #include "../def/game_history_defs.h"
+#include "../def/kwg_defs.h"
 #include "../def/move_defs.h"
+#include "../def/players_data_defs.h"
 #include "../def/rack_defs.h"
 #include "../def/thread_control_defs.h"
 #include "../ent/bag.h"
 #include "../ent/data_filepaths.h"
+#include "../ent/dictionary_word.h"
 #include "../ent/endgame_results.h"
 #include "../ent/equity.h"
 #include "../ent/game.h"
+#include "../ent/kwg.h"
 #include "../ent/move.h"
 #include "../ent/peg_adjust.h"
 #include "../ent/player.h"
+#include "../ent/rack.h"
 #include "../ent/thread_control.h"
 #include "../ent/transposition_table.h"
 #include "../util/io_util.h"
 #include "../util/string_util.h"
 #include "endgame.h"
 #include "gameplay.h"
+#include "kwg_maker.h"
 #include "move_gen.h"
+#include "word_prune.h"
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -37,6 +45,14 @@ enum {
   PEG_FIT_MAX_SOLVE_ITERATIONS = 10000,
   // Progress is printed this many times over a run.
   PEG_FIT_PROGRESS_REPORTS = 20,
+  // Above this search depth, per-leaf word pruning pays for itself on
+  // non-bag-emptying rollouts whose post-play boards differ across draws.
+  // At shallower depths, keeping the rollout game's existing KWG and valid
+  // cross-sets avoids rebuilding a GADDAG on every single leaf.
+  PEG_FIT_LEAF_PRUNE_MIN_PLIES = 3,
+  // Minimum rollouts per bag-emptying class before amortizing a pruned KWG
+  // pays off at shallow depths (< PEG_FIT_LEAF_PRUNE_MIN_PLIES).
+  PEG_FIT_CLASS_PRUNE_MIN_ROLLOUTS = 4,
 };
 
 // The fit stops once no class term moves by more than this many points.
@@ -60,9 +76,12 @@ typedef struct PegFitShared {
 typedef struct PegFitWorker {
   PegFitShared *shared;
   Game *game;
+  Game *prepared_game;
   Game *rollout_game;
+  Bag *pre_draw_bag;
   MoveList *all_moves;
   MoveList *best_move;
+  ThreadControl *endgame_tc;
   EndgameCtx *endgame_ctx;
   EndgameResults *endgame_results;
 } PegFitWorker;
@@ -113,15 +132,29 @@ static Equity peg_fit_get_spread(const Game *game, int player_index) {
          player_get_score(game_get_player(game, 1 - player_index));
 }
 
+static KWG *peg_fit_prune_kwg(const Game *game) {
+  const bool shared_kwg = game_get_data_is_shared(game, PLAYERS_DATA_TYPE_KWG);
+  const KWG *full_kwg = player_get_kwg(game_get_player(game, 0));
+  DictionaryWordList *word_list = dictionary_word_list_create();
+  if (game_get_variant(game) == GAME_VARIANT_CLASSIC && shared_kwg) {
+    generate_possible_words_with_cross_checks(game, full_kwg, word_list);
+  } else {
+    generate_possible_words(game, full_kwg, word_list);
+  }
+  KWG *pruned_kwg = make_kwg_from_words_small(
+      word_list, KWG_MAKER_OUTPUT_GADDAG, KWG_MAKER_MERGE_EXACT);
+  dictionary_word_list_destroy(word_list);
+  return pruned_kwg;
+}
+
 // The final spread of player_index when the endgame in game is solved
 // endgame_plies deep on the calling thread.
 static Equity peg_fit_solve_endgame(PegFitWorker *worker, const Game *game,
-                                    int player_index, uint64_t seed) {
-  ThreadControl *thread_control = thread_control_create();
-  thread_control_set_status(thread_control, THREAD_CONTROL_STATUS_STARTED);
+                                    int player_index, uint64_t seed,
+                                    bool skip_word_pruning) {
   EndgameArgs endgame_args;
   endgame_args_fill(
-      thread_control, game, /*tt_fraction_of_mem=*/0.0,
+      worker->endgame_tc, game, /*tt_fraction_of_mem=*/0.0,
       worker->shared->args->endgame_plies,
       DEFAULT_INITIAL_SMALL_MOVE_ARENA_SIZE, /*num_threads=*/1,
       /*use_heuristics=*/true, /*num_top_moves=*/1,
@@ -131,19 +164,41 @@ static Equity peg_fit_solve_endgame(PegFitWorker *worker, const Game *game,
       DUAL_LEXICON_MODE_IGNORANT, /*forced_pass_bypass=*/true,
       /*incremental_movegen=*/true, /*disable_best_reply_shortcuts=*/false,
       /*enable_pv_display=*/false, /*soft_time_limit=*/0.0,
-      /*hard_time_limit=*/0.0, seed, /*skip_word_pruning=*/false,
+      /*hard_time_limit=*/0.0, seed, skip_word_pruning,
       worker->shared->endgame_tt, /*max_workers=*/0, /*first_win=*/false,
       /*first_win_fallback_moves=*/0, /*use_initial_window=*/false,
       /*initial_alpha=*/0, /*initial_beta=*/0, /*external_deadline_ns=*/0,
       /*actual_move=*/NULL, &endgame_args);
   endgame_solve_inline(&worker->endgame_ctx, &endgame_args,
                        worker->endgame_results);
-  thread_control_destroy(thread_control);
   const int solver_spread = endgame_results_get_spread(
       worker->endgame_results, ENDGAME_RESULT_BEST, game);
   return int_to_equity(game_get_player_on_turn_index(game) == player_index
                            ? solver_spread
                            : -solver_spread);
+}
+
+// The mover's spread change from playing a bag-emptying move whose post-move
+// board, scores, pruned KWG, and cross-sets are already prepared in
+// worker->prepared_game.
+static Equity peg_fit_rollout_bag_emptier(PegFitWorker *worker, int mover,
+                                          Equity spread_before,
+                                          const Rack *mover_leave,
+                                          uint64_t seed) {
+  Game *game = worker->rollout_game;
+  game_copy(game, worker->prepared_game);
+  bag_copy(game_get_bag(game), worker->pre_draw_bag);
+  rack_reset(player_get_rack(game_get_player(game, 1 - mover)));
+  rack_copy(player_get_rack(game_get_player(game, mover)), mover_leave);
+  game_seed(game, seed);
+  draw_to_full_rack(game, 1 - mover);
+  draw_to_full_rack(game, mover);
+  if (game_over(game)) {
+    return peg_fit_get_spread(game, mover) - spread_before;
+  }
+  return peg_fit_solve_endgame(worker, game, mover, seed,
+                               /*skip_word_pruning=*/true) -
+         spread_before;
 }
 
 // The mover's spread change from playing move and then playing on to the end
@@ -158,10 +213,13 @@ static Equity peg_fit_rollout(PegFitWorker *worker, const Move *move,
   game_seed(game, seed);
   draw_to_full_rack(game, 1 - mover);
   play_move(move, game, NULL);
+  const int endgame_plies = worker->shared->args->endgame_plies;
+  const bool skip_leaf_pruning = endgame_plies < PEG_FIT_LEAF_PRUNE_MIN_PLIES;
   while (!game_over(game)) {
-    if (worker->shared->args->endgame_plies > 0 &&
-        bag_get_letters(game_get_bag(game)) == 0) {
-      return peg_fit_solve_endgame(worker, game, mover, seed) - spread_before;
+    if (endgame_plies > 0 && bag_get_letters(game_get_bag(game)) == 0) {
+      return peg_fit_solve_endgame(worker, game, mover, seed,
+                                   skip_leaf_pruning) -
+             spread_before;
     }
     play_move(get_top_equity_move(game, worker->best_move), game, NULL);
   }
@@ -221,19 +279,67 @@ static void peg_fit_analyze_position(PegFitWorker *worker, int game_idx,
   if (number_of_classes < 2) {
     return;
   }
+  const int mover = game_get_player_on_turn_index(game);
+  const Equity spread_before = peg_fit_get_spread(game, mover);
+  bool pre_draw_bag_ready = false;
   for (int class_idx = 0; class_idx <= args->number_of_values; class_idx++) {
     if (!position.has_class[class_idx]) {
       continue;
     }
+    const Move *candidate_move = &best_moves[class_idx];
+    const bool empties_bag =
+        args->endgame_plies > 0 &&
+        move_get_type(candidate_move) == GAME_EVENT_TILE_PLACEMENT_MOVE &&
+        move_get_tiles_played(candidate_move) >= number_of_tiles_in_bag;
     double total = 0;
-    for (int rollout_idx = 0; rollout_idx < args->rollouts_per_class;
-         rollout_idx++) {
-      // The same draws for every class of the position.
-      const uint64_t seed = peg_fit_mix_seed(
-          args->seed, ((uint64_t)game_idx << 8) | (uint64_t)turn,
-          (uint64_t)rollout_idx);
-      total += equity_to_double(
-          peg_fit_rollout(worker, &best_moves[class_idx], seed));
+    if (empties_bag) {
+      // All rollouts of a bag-emptying candidate share the exact same board
+      // and remaining tile union: play the move, prune the lexicon, and
+      // compute cross-sets once before the rollout loop.
+      if (!pre_draw_bag_ready) {
+        game_copy(worker->rollout_game, game);
+        return_rack_to_bag(worker->rollout_game, 1 - mover);
+        bag_copy(worker->pre_draw_bag, game_get_bag(worker->rollout_game));
+        pre_draw_bag_ready = true;
+      }
+      Rack mover_leave;
+      get_leave_for_move(candidate_move, game, &mover_leave);
+      game_copy(worker->prepared_game, game);
+      play_move(candidate_move, worker->prepared_game, NULL);
+      KWG *class_kwg = NULL;
+      const bool should_prune_class =
+          game_get_variant(game) != GAME_VARIANT_WOADWAGE &&
+          (args->endgame_plies >= PEG_FIT_LEAF_PRUNE_MIN_PLIES ||
+           args->rollouts_per_class >= PEG_FIT_CLASS_PRUNE_MIN_ROLLOUTS);
+      if (should_prune_class) {
+        class_kwg = peg_fit_prune_kwg(worker->prepared_game);
+        game_set_override_kwgs(worker->prepared_game, class_kwg, NULL,
+                               DUAL_LEXICON_MODE_IGNORANT);
+        game_gen_all_cross_sets(worker->prepared_game);
+      }
+      for (int rollout_idx = 0; rollout_idx < args->rollouts_per_class;
+           rollout_idx++) {
+        // The same draws for every class of the position.
+        const uint64_t seed = peg_fit_mix_seed(
+            args->seed, ((uint64_t)game_idx << 8) | (uint64_t)turn,
+            (uint64_t)rollout_idx);
+        total += equity_to_double(peg_fit_rollout_bag_emptier(
+            worker, mover, spread_before, &mover_leave, seed));
+      }
+      if (class_kwg != NULL) {
+        game_clear_override_kwgs(worker->prepared_game);
+        game_clear_override_kwgs(worker->rollout_game);
+        kwg_destroy(class_kwg);
+      }
+    } else {
+      for (int rollout_idx = 0; rollout_idx < args->rollouts_per_class;
+           rollout_idx++) {
+        // The same draws for every class of the position.
+        const uint64_t seed = peg_fit_mix_seed(
+            args->seed, ((uint64_t)game_idx << 8) | (uint64_t)turn,
+            (uint64_t)rollout_idx);
+        total += equity_to_double(peg_fit_rollout(worker, candidate_move, seed));
+      }
     }
     position.value[class_idx] =
         total / args->rollouts_per_class -
@@ -464,7 +570,8 @@ void peg_fit(const PegFitArgs *args, ErrorStack *error_stack) {
       .rollouts_played = 0,
   };
   if (args->endgame_plies > 0) {
-    shared.endgame_tt = transposition_table_create(args->tt_fraction_of_mem);
+    shared.endgame_tt = transposition_table_create_with_threads(
+        args->tt_fraction_of_mem, TT_MIN_SIZE_POWER, args->number_of_threads);
   }
   atomic_init(&shared.next_game, 0);
   cpthread_mutex_init(&shared.mutex);
@@ -477,12 +584,24 @@ void peg_fit(const PegFitArgs *args, ErrorStack *error_stack) {
       malloc_or_die(sizeof(cpthread_t) * (size_t)number_of_threads);
   for (int thread_idx = 0; thread_idx < number_of_threads; thread_idx++) {
     Game *game = game_duplicate(args->game);
+    Game *prepared_game = NULL;
+    Bag *pre_draw_bag = NULL;
+    ThreadControl *endgame_tc = NULL;
+    if (args->endgame_plies > 0) {
+      prepared_game = game_duplicate(game);
+      pre_draw_bag = bag_duplicate(game_get_bag(game));
+      endgame_tc = thread_control_create();
+      thread_control_set_status(endgame_tc, THREAD_CONTROL_STATUS_STARTED);
+    }
     workers[thread_idx] = (PegFitWorker){
         .shared = &shared,
         .game = game,
+        .prepared_game = prepared_game,
         .rollout_game = game_duplicate(game),
+        .pre_draw_bag = pre_draw_bag,
         .all_moves = move_list_create(PEG_FIT_INITIAL_MOVE_LIST_CAPACITY),
         .best_move = move_list_create(1),
+        .endgame_tc = endgame_tc,
         .endgame_ctx = NULL,
         .endgame_results = endgame_results_create(),
     };
@@ -493,9 +612,12 @@ void peg_fit(const PegFitArgs *args, ErrorStack *error_stack) {
     cpthread_join(threads[thread_idx]);
     PegFitWorker *worker = &workers[thread_idx];
     game_destroy(worker->game);
+    game_destroy(worker->prepared_game);
     game_destroy(worker->rollout_game);
+    bag_destroy(worker->pre_draw_bag);
     move_list_destroy(worker->all_moves);
     move_list_destroy(worker->best_move);
+    thread_control_destroy(worker->endgame_tc);
     endgame_ctx_destroy(worker->endgame_ctx);
     endgame_results_destroy(worker->endgame_results);
   }

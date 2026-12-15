@@ -44,8 +44,224 @@ static void test_transposition_table_parallel_zero(void) {
   transposition_table_destroy(tt);
 }
 
+static void test_transposition_table_tie_breaking_rotation(void) {
+  TranspositionTable *tt = transposition_table_create(0);
+  const uint64_t bucket_bits = 0x13579ULL & tt->bucket_mask;
+
+  // Fill all TT_BUCKET_SIZE slots with equal-rank (impure depth 3) entries.
+  // Use sequential top-byte values 0..TT_BUCKET_SIZE-1 so each lands in its
+  // corresponding starting slot in an empty bucket.
+  uint64_t initial_hashes[TT_BUCKET_SIZE];
+  for (int slot_idx = 0; slot_idx < TT_BUCKET_SIZE; slot_idx++) {
+    initial_hashes[slot_idx] =
+        ((uint64_t)slot_idx << 56) |
+        ((uint64_t)(slot_idx + 1) << tt->index_bits) | bucket_bits;
+    TTEntry entry;
+    ttentry_reset(&entry);
+    entry.score = (int16_t)(10 + slot_idx);
+    entry.flag_and_depth = (uint8_t)((TT_EXACT << 6) | 3);
+    transposition_table_store(tt, initial_hashes[slot_idx], entry);
+  }
+  for (int slot_idx = 0; slot_idx < TT_BUCKET_SIZE; slot_idx++) {
+    assert(ttentry_valid(
+        transposition_table_lookup(tt, initial_hashes[slot_idx])));
+  }
+
+  // Now evict one entry at a time using incoming hashes whose top byte
+  // selects each distinct slot 0..TT_BUCKET_SIZE-1; every original entry
+  // should eventually be evicted (not just slot 0 repeatedly).
+  int evicted_count = 0;
+  for (int target_slot = 0; target_slot < TT_BUCKET_SIZE; target_slot++) {
+    const uint64_t challenger_hash =
+        ((uint64_t)target_slot << 56) |
+        ((uint64_t)(100 + target_slot) << tt->index_bits) | bucket_bits;
+    TTEntry challenger;
+    ttentry_reset(&challenger);
+    challenger.score = (int16_t)(100 + target_slot);
+    challenger.flag_and_depth = (uint8_t)((TT_EXACT << 6) | 3);
+    transposition_table_store(tt, challenger_hash, challenger);
+    assert(ttentry_score(transposition_table_lookup(tt, challenger_hash)) ==
+           100 + target_slot);
+  }
+  for (int slot_idx = 0; slot_idx < TT_BUCKET_SIZE; slot_idx++) {
+    if (!ttentry_valid(
+            transposition_table_lookup(tt, initial_hashes[slot_idx]))) {
+      evicted_count++;
+    }
+  }
+  assert(evicted_count == TT_BUCKET_SIZE);
+  transposition_table_destroy(tt);
+}
+
+static void test_transposition_table_pure_priority(void) {
+  TranspositionTable *tt = transposition_table_create(0);
+  const uint64_t bucket_bits = 0x2468AULL & tt->bucket_mask;
+
+  // Populate bucket with:
+  //   slot 0: pure depth 1 (rank 6)
+  //   slot 1: impure depth 2 (rank 5 — lowest, should be evicted first)
+  //   slot 2: pure depth 4 (rank 12)
+  //   slot 3: impure depth 5 (rank 11)
+  const uint8_t depths[TT_BUCKET_SIZE] = {
+      (uint8_t)(TT_PURE_BIT | 1),
+      2,
+      (uint8_t)(TT_PURE_BIT | 4),
+      5,
+  };
+  uint64_t hashes[TT_BUCKET_SIZE + 1];
+  for (int slot_idx = 0; slot_idx <= TT_BUCKET_SIZE; slot_idx++) {
+    hashes[slot_idx] =
+        ((uint64_t)(slot_idx + 1) << tt->index_bits) | bucket_bits;
+  }
+  for (int slot_idx = 0; slot_idx < TT_BUCKET_SIZE; slot_idx++) {
+    TTEntry entry;
+    ttentry_reset(&entry);
+    entry.score = (int16_t)(20 + slot_idx);
+    entry.flag_and_depth = (uint8_t)((TT_EXACT << 6) | depths[slot_idx]);
+    transposition_table_store(tt, hashes[slot_idx], entry);
+  }
+
+  const TTEntry pure_lu = transposition_table_lookup(tt, hashes[0]);
+  assert(ttentry_valid(pure_lu));
+  assert(ttentry_is_pure(pure_lu));
+  assert(ttentry_search_depth(pure_lu) == 1);
+
+  const TTEntry impure_lu = transposition_table_lookup(tt, hashes[1]);
+  assert(ttentry_valid(impure_lu));
+  assert(!ttentry_is_pure(impure_lu));
+  assert(ttentry_search_depth(impure_lu) == 2);
+
+  // Storing a new entry must evict impure depth 2 (hashes[1]), preserving
+  // pure depth 1 (hashes[0]), pure depth 4 (hashes[2]), and impure depth 5.
+  TTEntry incoming;
+  ttentry_reset(&incoming);
+  incoming.score = 88;
+  incoming.flag_and_depth = (uint8_t)((TT_EXACT << 6) | 3);
+  transposition_table_store(tt, hashes[TT_BUCKET_SIZE], incoming);
+
+  assert(ttentry_score(
+             transposition_table_lookup(tt, hashes[TT_BUCKET_SIZE])) == 88);
+  assert(!ttentry_valid(transposition_table_lookup(tt, hashes[1])));
+  assert(ttentry_valid(transposition_table_lookup(tt, hashes[0])));
+  assert(ttentry_valid(transposition_table_lookup(tt, hashes[2])));
+  assert(ttentry_valid(transposition_table_lookup(tt, hashes[3])));
+
+  transposition_table_destroy(tt);
+}
+
+static void test_transposition_table_store_prefer_deeper(void) {
+  TranspositionTable *tt = transposition_table_create(0);
+  const uint64_t key = 0xA1B2C3D4E5F60718ULL;
+
+  // Initial impure depth-5 exact entry.
+  TTEntry d5_exact;
+  ttentry_reset(&d5_exact);
+  d5_exact.score = 42;
+  d5_exact.flag_and_depth = (uint8_t)((TT_EXACT << 6) | 5);
+  d5_exact.tiny_move = 111;
+  transposition_table_store_prefer_deeper(tt, key, d5_exact);
+
+  // Shallower impure entry (depth 3) must NOT overwrite depth 5.
+  TTEntry d3_exact;
+  ttentry_reset(&d3_exact);
+  d3_exact.score = -10;
+  d3_exact.flag_and_depth = (uint8_t)((TT_EXACT << 6) | 3);
+  d3_exact.tiny_move = 222;
+  transposition_table_store_prefer_deeper(tt, key, d3_exact);
+  TTEntry lu = transposition_table_lookup(tt, key);
+  assert(ttentry_score(lu) == 42);
+  assert(ttentry_search_depth(lu) == 5);
+  assert(ttentry_flag(lu) == TT_EXACT);
+
+  // Equal-depth bound must NOT degrade TT_EXACT.
+  TTEntry d5_lower;
+  ttentry_reset(&d5_lower);
+  d5_lower.score = 50;
+  d5_lower.flag_and_depth = (uint8_t)((TT_LOWER << 6) | 5);
+  d5_lower.tiny_move = 333;
+  transposition_table_store_prefer_deeper(tt, key, d5_lower);
+  lu = transposition_table_lookup(tt, key);
+  assert(ttentry_score(lu) == 42);
+  assert(ttentry_flag(lu) == TT_EXACT);
+
+  // Strictly deeper impure bound (depth 6) DOES overwrite depth 5 exact.
+  TTEntry d6_upper;
+  ttentry_reset(&d6_upper);
+  d6_upper.score = 35;
+  d6_upper.flag_and_depth = (uint8_t)((TT_UPPER << 6) | 6);
+  d6_upper.tiny_move = 444;
+  transposition_table_store_prefer_deeper(tt, key, d6_upper);
+  lu = transposition_table_lookup(tt, key);
+  assert(ttentry_score(lu) == 35);
+  assert(ttentry_search_depth(lu) == 6);
+  assert(ttentry_flag(lu) == TT_UPPER);
+
+  // Equal-depth TT_EXACT DOES upgrade TT_UPPER.
+  TTEntry d6_exact;
+  ttentry_reset(&d6_exact);
+  d6_exact.score = 33;
+  d6_exact.flag_and_depth = (uint8_t)((TT_EXACT << 6) | 6);
+  d6_exact.tiny_move = 555;
+  transposition_table_store_prefer_deeper(tt, key, d6_exact);
+  lu = transposition_table_lookup(tt, key);
+  assert(ttentry_score(lu) == 33);
+  assert(ttentry_flag(lu) == TT_EXACT);
+
+  // Pure depth-2 bound upgrades impure depth-6 exact.
+  TTEntry pure_d2_lower;
+  ttentry_reset(&pure_d2_lower);
+  pure_d2_lower.score = 30;
+  pure_d2_lower.flag_and_depth = (uint8_t)((TT_LOWER << 6) | TT_PURE_BIT | 2);
+  pure_d2_lower.tiny_move = 666;
+  transposition_table_store_prefer_deeper(tt, key, pure_d2_lower);
+  lu = transposition_table_lookup(tt, key);
+  assert(ttentry_is_pure(lu));
+  assert(ttentry_score(lu) == 30);
+  assert(ttentry_search_depth(lu) == 2);
+
+  // Deeper impure entry (depth 20) must NOT clobber pure entry.
+  TTEntry d20_exact;
+  ttentry_reset(&d20_exact);
+  d20_exact.score = 99;
+  d20_exact.flag_and_depth = (uint8_t)((TT_EXACT << 6) | 20);
+  d20_exact.tiny_move = 777;
+  transposition_table_store_prefer_deeper(tt, key, d20_exact);
+  lu = transposition_table_lookup(tt, key);
+  assert(ttentry_is_pure(lu));
+  assert(ttentry_score(lu) == 30);
+
+  // Pure TT_EXACT upgrades pure TT_LOWER, and pure TT_UPPER cannot downgrade
+  // it back.
+  TTEntry pure_d2_exact;
+  ttentry_reset(&pure_d2_exact);
+  pure_d2_exact.score = 31;
+  pure_d2_exact.flag_and_depth = (uint8_t)((TT_EXACT << 6) | TT_PURE_BIT | 2);
+  pure_d2_exact.tiny_move = 888;
+  transposition_table_store_prefer_deeper(tt, key, pure_d2_exact);
+  lu = transposition_table_lookup(tt, key);
+  assert(ttentry_is_pure(lu));
+  assert(ttentry_flag(lu) == TT_EXACT);
+  assert(ttentry_score(lu) == 31);
+
+  TTEntry pure_d5_upper;
+  ttentry_reset(&pure_d5_upper);
+  pure_d5_upper.score = 40;
+  pure_d5_upper.flag_and_depth = (uint8_t)((TT_UPPER << 6) | TT_PURE_BIT | 5);
+  pure_d5_upper.tiny_move = 999;
+  transposition_table_store_prefer_deeper(tt, key, pure_d5_upper);
+  lu = transposition_table_lookup(tt, key);
+  assert(ttentry_is_pure(lu));
+  assert(ttentry_flag(lu) == TT_EXACT);
+  assert(ttentry_score(lu) == 31);
+
+  transposition_table_destroy(tt);
+}
+
 void test_transposition_table(void) {
   test_transposition_table_parallel_zero();
+  test_transposition_table_tie_breaking_rotation();
+  test_transposition_table_pure_priority();
+  test_transposition_table_store_prefer_deeper();
   const uint64_t zobrist_bytes =
       sizeof(Zobrist) + prng_allocation_size() +
       ((uint64_t)BOARD_DIM * BOARD_DIM * sizeof(uint64_t *)) +
