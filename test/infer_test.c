@@ -2442,9 +2442,9 @@ static void test_infer_steer(void) {
   // The fit is the same for any number of threads, and is not made on too
   // few racks.
   Config *config = create_carry_test_config(false);
-  InferenceLossModel *models[2];
-  const int numbers_of_threads[2] = {1, 3};
-  for (int model_idx = 0; model_idx < 2; model_idx++) {
+  InferenceLossModel *models[3];
+  const int numbers_of_threads[3] = {1, 3, 8};
+  for (int model_idx = 0; model_idx < 3; model_idx++) {
     models[model_idx] = calloc_or_die(1, sizeof(InferenceLossModel));
     const int number_of_fitted_racks = fit_steer_test_model(
         config, 12, 60, numbers_of_threads[model_idx], 0, models[model_idx]);
@@ -2452,6 +2452,7 @@ static void test_infer_steer(void) {
     assert(number_of_fitted_racks <= 60);
   }
   assert_loss_models_are_equal(models[0], models[1]);
+  assert_loss_models_are_equal(models[0], models[2]);
   assert(isfinite(models[0]->intercept));
   assert(isfinite(models[0]->slope));
   assert(models[0]->clip == INFERENCE_STEER_LOSS_CLIP);
@@ -2464,6 +2465,7 @@ static void test_infer_steer(void) {
   assert_loss_models_are_equal(models[0], models[1]);
   free(models[0]);
   free(models[1]);
+  free(models[2]);
   config_destroy(config);
 
   const int no_events[] = {-1};
@@ -2548,12 +2550,76 @@ static void test_infer_steer(void) {
   free(hard_margin_leaves[1]);
 }
 
+// Verifies 1-thread vs 8-thread bit-identical AliasMethod, subtotals, and
+// stats on 4-unknown-tile census placements and exchanges (depth-2 subtree
+// work units, worker-local buffers, parallel sort, and k-way merge), plus
+// multi-thread carry-over parity.
+static void test_infer_multithread_census_and_carry_parity(void) {
+  if (BOARD_DIM != 15) {
+    return;
+  }
+  for (int weighted_idx = 0; weighted_idx < 2; weighted_idx++) {
+    const bool weighted = weighted_idx == 1;
+    const char *settings =
+        weighted ? "set -inftemp 4 -ima 10000" : "set -inftemp 0 -ima 5";
+
+    Config *single_config = create_config_for_threads_test(1);
+    load_and_exec_config_or_die(single_config, "cgp " QI_QI_CGP);
+    load_and_exec_config_or_die(single_config, settings);
+    InferenceResults *expected_play = inference_results_create(NULL);
+    InferenceResults *expected_exchange = inference_results_create(NULL);
+    assert(infer_for_test(NULL, single_config, 0, 22, 0, "JUX", "", "AEEIOST",
+                          expected_play) == ERROR_STATUS_SUCCESS);
+    assert(infer_for_test(NULL, single_config, 0, 0, 3, "", "JUX", "AEEIOST",
+                          expected_exchange) == ERROR_STATUS_SUCCESS);
+    config_destroy(single_config);
+
+    Config *multi_config = create_config_for_threads_test(8);
+    load_and_exec_config_or_die(multi_config, "cgp " QI_QI_CGP);
+    load_and_exec_config_or_die(multi_config, settings);
+    InferenceCtx *ctx = NULL;
+    InferenceResults *actual = inference_results_create(NULL);
+    assert(infer_for_test(&ctx, multi_config, 0, 22, 0, "JUX", "", "AEEIOST",
+                          actual) == ERROR_STATUS_SUCCESS);
+    assert_inference_results_count_the_same(actual, expected_play);
+    assert(infer_for_test(&ctx, multi_config, 0, 0, 3, "", "JUX", "AEEIOST",
+                          actual) == ERROR_STATUS_SUCCESS);
+    assert_inference_results_count_the_same(actual, expected_exchange);
+    inference_results_destroy(actual);
+    inference_ctx_destroy(ctx);
+    config_destroy(multi_config);
+
+    inference_results_destroy(expected_play);
+    inference_results_destroy(expected_exchange);
+  }
+
+  // Carry-over chain parity between 1 and 8 threads (exercises carry_only
+  // intermediate sync plays and incremental KLV carry-over weight walks).
+  InferenceResults *carry_results[2];
+  const int carry_threads[2] = {1, 8};
+  for (int run_idx = 0; run_idx < 2; run_idx++) {
+    Config *carry_config = create_carry_test_config(true);
+    char *threads_cmd =
+        get_formatted_string("set -threads %d", carry_threads[run_idx]);
+    load_and_exec_config_or_die(carry_config, threads_cmd);
+    free(threads_cmd);
+    carry_results[run_idx] = inference_results_create(NULL);
+    assert(infer_for_test_with_history(carry_config, carry_results[run_idx], 12,
+                                       NULL) == ERROR_STATUS_SUCCESS);
+    config_destroy(carry_config);
+  }
+  assert_inference_results_count_the_same(carry_results[1], carry_results[0]);
+  inference_results_destroy(carry_results[0]);
+  inference_results_destroy(carry_results[1]);
+}
+
 void test_infer(void) {
   test_inference_carry_tables();
   test_infer_carry();
   test_infer_carry_validity();
   test_inference_loss_model();
   test_infer_steer();
+  test_infer_multithread_census_and_carry_parity();
   test_softmax_weights();
   test_infer_divergence_from_draws();
   test_infer_movegen_accounting();

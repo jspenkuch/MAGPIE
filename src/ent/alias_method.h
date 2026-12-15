@@ -36,6 +36,7 @@ typedef struct AliasMethod {
   uint32_t capacity;
   uint64_t total_item_count;
   bool use_weights;
+  bool already_sorted;
   cpthread_mutex_t mutex;
 } AliasMethod;
 
@@ -50,6 +51,7 @@ static inline AliasMethod *alias_method_create(void) {
   am->num_items = 0;
   am->total_item_count = 0;
   am->use_weights = false;
+  am->already_sorted = false;
   cpthread_mutex_init(&am->mutex);
   return am;
 }
@@ -68,6 +70,31 @@ static inline void alias_method_reset(AliasMethod *am) {
   am->total_item_count = 0;
   am->use_weights = false;
   am->has_exchanged_racks = false;
+  am->already_sorted = false;
+}
+
+static inline void alias_method_ensure_capacity(AliasMethod *am,
+                                                uint32_t needed_capacity,
+                                                bool need_exchanged_racks) {
+  if (needed_capacity > am->capacity) {
+    uint32_t new_capacity =
+        am->capacity > 0 ? am->capacity : INITIAL_AM_ENTRIES_SIZE;
+    while (new_capacity < needed_capacity) {
+      if (new_capacity > UINT32_MAX / 2) {
+        new_capacity = needed_capacity;
+        break;
+      }
+      new_capacity *= 2;
+    }
+    am->items = (AliasMethodItem *)realloc_or_die(
+        am->items, sizeof(AliasMethodItem) * new_capacity);
+    am->capacity = new_capacity;
+  }
+  if (need_exchanged_racks && am->exchanged_racks_capacity < am->capacity) {
+    am->exchanged_racks = (EncodedRack *)realloc_or_die(
+        am->exchanged_racks, sizeof(EncodedRack) * am->capacity);
+    am->exchanged_racks_capacity = am->capacity;
+  }
 }
 
 static inline bool alias_method_has_exchanged_racks(const AliasMethod *am) {
@@ -85,6 +112,7 @@ static inline uint32_t alias_method_append_item(AliasMethod *am, int count) {
   const uint32_t new_item_index = am->num_items;
   am->total_item_count += (uint64_t)count;
   am->num_items++;
+  am->already_sorted = false;
   am->items[new_item_index].count = (uint32_t)count;
   return new_item_index;
 }
@@ -236,13 +264,17 @@ static inline bool alias_method_generate_tables(AliasMethod *am) {
 
   // Sort the items (by rack, then weight/count) so the tables, and the racks a
   // seeded sample draws, do not depend on the order the items were added in:
-  // inference threads add them in whatever order they finish.
-  int (*compare_items)(const void *, const void *) =
-      am->use_weights ? alias_method_compare_weighted_items
-                      : alias_method_compare_items;
-  qsort(am->items, am->num_items, sizeof(AliasMethodItem), compare_items);
-  if (am->has_exchanged_racks) {
-    alias_method_sort_exchanged_racks(am, compare_items);
+  // inference threads add them in whatever order they finish. Skip if the
+  // caller already merged pre-sorted items (and exchanged racks, if present).
+  if (!am->already_sorted) {
+    int (*compare_items)(const void *, const void *) =
+        am->use_weights ? alias_method_compare_weighted_items
+                        : alias_method_compare_items;
+    qsort(am->items, am->num_items, sizeof(AliasMethodItem), compare_items);
+    if (am->has_exchanged_racks) {
+      alias_method_sort_exchanged_racks(am, compare_items);
+    }
+    am->already_sorted = true;
   }
 
   uint32_t num_overfull_items = 0;

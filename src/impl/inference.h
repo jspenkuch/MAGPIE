@@ -20,4 +20,14 @@ void infer(InferenceArgs *args, InferenceCtx **ctx, InferenceResults *results,
 void infer_without_ctx(InferenceArgs *args, InferenceResults *results,
                        ErrorStack *error_stack);
 
+// Runs a single inference pass over all racks and evaluates the posterior
+// probability of truth_leave at each positive temperature in temperatures[0..num_temps-1],
+// writing the results to out_probabilities[0..num_temps-1] without building any
+// AliasMethod tables.
+void infer_evaluate_temperature_grid(InferenceArgs *args, InferenceCtx **ctx,
+                                     const Equity *temperatures, int num_temps,
+                                     const Rack *truth_leave,
+                                     double *out_probabilities,
+                                     ErrorStack *error_stack);
+
 #endif

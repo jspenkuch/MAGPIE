@@ -3,6 +3,7 @@
 #include "../compat/cpthread.h"
 #include "../compat/cpthread_defs.h"
 #include "../compat/ctime.h"
+#include "../compat/memory_info.h"
 #include "../def/equity_defs.h"
 #include "../def/game_defs.h"
 #include "../def/kwg_defs.h"
@@ -11,8 +12,8 @@
 #include "../def/players_data_defs.h"
 #include "../def/rack_defs.h"
 #include "../def/thread_control_defs.h"
-#include "../ent/bit_rack.h"
 #include "../ent/board.h"
+#include "../ent/cross_set_cache.h"
 #include "../ent/dictionary_word.h"
 #include "../ent/equity.h"
 #include "../ent/game.h"
@@ -52,6 +53,9 @@ enum {
   // A board slot plays this many games looking for one that stops in the
   // window before giving up.
   CENSUS_MAX_TRIES_PER_BOARD = 100000,
+  // Striped reduction locks over the lattice so workers reduce disjoint
+  // slices concurrently without serializing on a single mutex.
+  CENSUS_GEN_REDUCE_STRIPES = 64,
 };
 
 // https://prng.di.unimi.it/splitmix64.c, as wolges's census_mix64
@@ -200,6 +204,7 @@ typedef struct CensusShared {
   CensusPlayScoresCacheEntry *play_scores_cache;
 
   cpthread_mutex_t mutex;
+  cpthread_mutex_t reduce_mutexes[CENSUS_GEN_REDUCE_STRIPES];
   uint64_t next_board;
   uint64_t completed_boards;
   bool failed;
@@ -210,7 +215,9 @@ typedef struct CensusShared {
 
 typedef struct CensusWorker {
   CensusShared *shared;
+  int thread_index;
   Game *game;
+  CrossSetCache *cross_set_cache;
   MoveList *move_list;
   Equity *play_scores;
   Equity *rack_best;
@@ -319,21 +326,41 @@ static void census_value_board(CensusWorker *worker, uint64_t board_index) {
       .scatter = shared->scatter,
   };
   census_apportion(&apportion_args, worker->sums, worker->rack_best);
-  // The board's value of each leave, rounded to a millipoint, outside the
-  // lock.
+  // Reduce the board's values into the shared totals in disjoint stripes,
+  // rounding each stripe right before locking it so sums[stripe] stays hot
+  // in cache and workers reduce different stripes concurrently.
   CensusSums *sums = worker->sums;
-  for (uint32_t index = 0; index < lattice_size; index++) {
-    if (sums[index].den > 0.0) {
-      sums[index].num = round(sums[index].num / sums[index].den);
+  const uint32_t stripe_size =
+      (lattice_size + CENSUS_GEN_REDUCE_STRIPES - 1) /
+      CENSUS_GEN_REDUCE_STRIPES;
+  const uint32_t start_stripe =
+      (uint32_t)worker->thread_index % CENSUS_GEN_REDUCE_STRIPES;
+  for (uint32_t offset = 0; offset < CENSUS_GEN_REDUCE_STRIPES; offset++) {
+    const uint32_t stripe =
+        (start_stripe + offset) % CENSUS_GEN_REDUCE_STRIPES;
+    const uint32_t stripe_start = stripe * stripe_size;
+    if (stripe_start >= lattice_size) {
+      continue;
     }
+    uint32_t stripe_end = stripe_start + stripe_size;
+    if (stripe_end > lattice_size) {
+      stripe_end = lattice_size;
+    }
+    for (uint32_t index = stripe_start; index < stripe_end; index++) {
+      if (sums[index].den > 0.0) {
+        sums[index].num = round(sums[index].num / sums[index].den);
+      }
+    }
+    cpthread_mutex_lock(&shared->reduce_mutexes[stripe]);
+    for (uint32_t index = stripe_start; index < stripe_end; index++) {
+      if (sums[index].den > 0.0) {
+        shared->sum[index] += sums[index].num;
+        shared->count[index]++;
+      }
+    }
+    cpthread_mutex_unlock(&shared->reduce_mutexes[stripe]);
   }
   cpthread_mutex_lock(&shared->mutex);
-  for (uint32_t index = 0; index < lattice_size; index++) {
-    if (sums[index].den > 0.0) {
-      shared->sum[index] += sums[index].num;
-      shared->count[index]++;
-    }
-  }
   shared->completed_boards++;
   cpthread_mutex_unlock(&shared->mutex);
 }
@@ -445,6 +472,63 @@ static void census_write_klv(const CensusShared *shared,
   klv_destroy(klv);
 }
 
+typedef struct CensusRackValueWriteContext {
+  RackValueTable *rvt;
+  const double *values;
+  const bool *ever_valued;
+  const uint32_t *rank_terms;
+  const uint8_t *letter_counts;
+  const int *counts_after;
+  uint32_t full_rack_start;
+  int num_letters;
+  int stride;
+  uint32_t written_racks;
+} CensusRackValueWriteContext;
+
+static void census_write_rack_values_walk(CensusRackValueWriteContext *context,
+                                          int ml, int remaining,
+                                          uint32_t rank_within,
+                                          uint32_t rvt_index) {
+  if (remaining == 0) {
+    const uint32_t lattice_index = context->full_rack_start + rank_within;
+    if (context->ever_valued[lattice_index]) {
+      int32_t stored = (Equity)llround(context->values[lattice_index]);
+      if (stored > RACK_VALUE_TABLE_MAX_VALUE) {
+        stored = RACK_VALUE_TABLE_MAX_VALUE;
+      } else if (stored < RACK_VALUE_TABLE_MIN_VALUE) {
+        stored = RACK_VALUE_TABLE_MIN_VALUE;
+      }
+      rack_value_table_write_stored(context->rvt, rvt_index, stored);
+      context->written_racks++;
+    }
+    return;
+  }
+  if (ml == context->num_letters || context->counts_after[ml] < remaining) {
+    return;
+  }
+  const int letter_count = context->letter_counts[ml];
+  const int max_count = letter_count < remaining ? letter_count : remaining;
+  const int min_count = remaining > context->counts_after[ml + 1]
+                            ? remaining - context->counts_after[ml + 1]
+                            : 0;
+  const bool is_last_letter = ml == context->num_letters - 1;
+  const int stride = context->stride;
+  for (int count = min_count; count <= max_count; count++) {
+    const uint32_t rvt_offset =
+        context->rvt->rank_offsets[ml][remaining][count];
+    if (rvt_offset == UINT32_MAX) {
+      continue;
+    }
+    const uint32_t rank_term =
+        is_last_letter
+            ? 0
+            : context->rank_terms[((ml * stride) + remaining) * stride + count];
+    census_write_rack_values_walk(context, ml + 1, remaining - count,
+                                  rank_within + rank_term,
+                                  rvt_index + rvt_offset);
+  }
+}
+
 // Writes the valued full racks as the rack value table table_name
 // (rack_value_table.h), on the scale of the leaves hashing to klv_hash: a
 // rack's value is its mean best equity over the boards that could deal it,
@@ -459,8 +543,11 @@ static void census_write_rack_values(const CensusShared *shared,
   const LetterDistribution *ld = game_get_ld(shared->args->game);
   const int num_letters = census_lattice_get_num_letters(lattice);
   uint8_t letter_counts[CENSUS_MAX_LETTERS] = {0};
-  for (int ml = 0; ml < num_letters; ml++) {
+  int counts_after[CENSUS_MAX_LETTERS + 1];
+  counts_after[num_letters] = 0;
+  for (int ml = num_letters - 1; ml >= 0; ml--) {
     letter_counts[ml] = (uint8_t)ld_get_dist(ld, ml);
+    counts_after[ml] = counts_after[ml + 1] + letter_counts[ml];
   }
   RackValueTable *rvt =
       rack_value_table_create_unvalued(letter_counts, num_letters, klv_hash);
@@ -470,23 +557,41 @@ static void census_write_rack_values(const CensusShared *shared,
              table_name);
     return;
   }
-  const uint32_t full_rack_start = census_lattice_get_full_rack_start(lattice);
-  uint8_t tally[CENSUS_MAX_LETTERS];
-  for (uint32_t index = full_rack_start; index < shared->lattice_size;
-       index++) {
-    if (!ever_valued[index]) {
-      continue;
-    }
-    census_lattice_unrank(lattice, index, tally);
-    BitRack bit_rack = bit_rack_create_empty();
-    for (int ml = 0; ml < num_letters; ml++) {
-      for (int copy_idx = 0; copy_idx < tally[ml]; copy_idx++) {
-        bit_rack_add_letter(&bit_rack, (MachineLetter)ml);
+  const int stride = (RACK_SIZE) + 1;
+  uint32_t *rank_terms =
+      malloc_or_die((size_t)num_letters * (size_t)stride * (size_t)stride *
+                    sizeof(uint32_t));
+  for (int ml = 0; ml < num_letters; ml++) {
+    for (int unplaced = 0; unplaced <= (RACK_SIZE); unplaced++) {
+      for (int count = 0; count <= (RACK_SIZE); count++) {
+        rank_terms[((ml * stride) + unplaced) * stride + count] =
+            census_lattice_rank_term(lattice, (MachineLetter)ml, unplaced,
+                                     count);
       }
     }
-    if (!rack_value_table_set(rvt, &bit_rack, (Equity)llround(values[index]))) {
-      log_fatal("the census valued a rack its distribution cannot deal");
-    }
+  }
+  const uint32_t full_rack_start = census_lattice_get_full_rack_start(lattice);
+  uint32_t total_valued_full_racks = 0;
+  for (uint32_t index = full_rack_start; index < shared->lattice_size;
+       index++) {
+    total_valued_full_racks += ever_valued[index] ? 1U : 0U;
+  }
+  CensusRackValueWriteContext context = {
+      .rvt = rvt,
+      .values = values,
+      .ever_valued = ever_valued,
+      .rank_terms = rank_terms,
+      .letter_counts = letter_counts,
+      .counts_after = counts_after,
+      .full_rack_start = full_rack_start,
+      .num_letters = num_letters,
+      .stride = stride,
+      .written_racks = 0,
+  };
+  census_write_rack_values_walk(&context, 0, RACK_SIZE, 0, 0);
+  free(rank_terms);
+  if (context.written_racks != total_valued_full_racks) {
+    log_fatal("the census valued a rack its distribution cannot deal");
   }
   rack_value_table_write(rvt, shared->args->data_paths, table_name,
                          error_stack);
@@ -594,18 +699,12 @@ void census_gen(const CensusGenArgs *args, ErrorStack *error_stack) {
   Equity *leave = calloc_or_die(lattice_size, sizeof(Equity));
   if (!args->null_start) {
     const KLV *klv = player_get_klv(game_get_player(args->game, 0));
-    uint8_t tally[CENSUS_MAX_LETTERS];
-    Rack leave_rack;
-    rack_set_dist_size_and_reset(&leave_rack, num_letters);
-    for (uint32_t index = census_lattice_get_size_start(lattice, 1);
-         index < census_lattice_get_full_rack_start(lattice); index++) {
-      census_lattice_unrank(lattice, index, tally);
-      rack_reset(&leave_rack);
-      for (int ml = 0; ml < num_letters; ml++) {
-        rack_add_letters(&leave_rack, (MachineLetter)ml, tally[ml]);
-      }
-      leave[index] = klv_get_leave_value(klv, &leave_rack);
-    }
+    census_leaves_from_klv(lattice, klv, leave);
+    leave[0] = 0;
+    const uint32_t full_rack_start =
+        census_lattice_get_full_rack_start(lattice);
+    memset(&leave[full_rack_start], 0,
+           sizeof(Equity) * (lattice_size - full_rack_start));
   }
   // The leaves as the means found them, before the rounding the next
   // generation plays with: what the census writes.
@@ -637,6 +736,10 @@ void census_gen(const CensusGenArgs *args, ErrorStack *error_stack) {
       .count = calloc_or_die(lattice_size, sizeof(uint32_t)),
   };
   cpthread_mutex_init(&shared.mutex);
+  for (int stripe_idx = 0; stripe_idx < CENSUS_GEN_REDUCE_STRIPES;
+       stripe_idx++) {
+    cpthread_mutex_init(&shared.reduce_mutexes[stripe_idx]);
+  }
 
   int number_of_threads =
       args->number_of_threads < 1 ? 1 : args->number_of_threads;
@@ -648,7 +751,12 @@ void census_gen(const CensusGenArgs *args, ErrorStack *error_stack) {
   for (int thread_idx = 0; thread_idx < number_of_threads; thread_idx++) {
     CensusWorker *worker = &workers[thread_idx];
     worker->shared = &shared;
+    worker->thread_index = thread_idx;
     worker->game = game_duplicate(args->game);
+    worker->cross_set_cache =
+        cross_set_cache_create(CROSS_SET_CACHE_INDEX_BITS);
+    cross_set_cache_set_salt(worker->cross_set_cache, 1);
+    game_set_cross_set_cache(worker->game, worker->cross_set_cache);
     worker->move_list = move_list_create(1);
     worker->play_scores = malloc_or_die(sizeof(Equity) * lattice_size);
     worker->rack_best = malloc_or_die(sizeof(Equity) * lattice_size);
@@ -770,6 +878,7 @@ void census_gen(const CensusGenArgs *args, ErrorStack *error_stack) {
   for (int thread_idx = 0; thread_idx < number_of_threads; thread_idx++) {
     CensusWorker *worker = &workers[thread_idx];
     game_destroy(worker->game);
+    cross_set_cache_destroy(worker->cross_set_cache);
     move_list_destroy(worker->move_list);
     free(worker->play_scores);
     free(worker->rack_best);
