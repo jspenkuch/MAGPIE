@@ -228,6 +228,19 @@ static void test_peg_fit_command(void) {
   char *solved = get_string_from_file_or_die(solved_filename);
   assert_table_rows(solved, PEG_ADJUST_STANDARD_VALUES_LENGTH);
 
+  // Solved endgames with multiple rollouts per class (exercising reusable
+  // worker ThreadControl and bag-emptying class KWG pruning) are deterministic
+  // across thread counts.
+  char *solved_short_1 =
+      fit_table(config, tmp_dir, "2 4 1", "fit_solved_short_1",
+                PEG_FIT_TEST_MIN_TILES_LEFT, "-threads 1 -seed 1");
+  char *solved_short_2 =
+      fit_table(config, tmp_dir, "2 4 1", "fit_solved_short_2",
+                PEG_FIT_TEST_MIN_TILES_LEFT, "-threads 2 -seed 1");
+  assert_strings_equal(solved_short_1, solved_short_2);
+  free(solved_short_2);
+  free(solved_short_1);
+
   // Self-play with a table fits against equities without it, and names it.
   load_and_exec_config_or_die(config, "pegfit 2 1 0 fit_quackle -threads 2 "
                                       "-pegadjust quackle_pegadjust");

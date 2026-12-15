@@ -40,6 +40,11 @@ enum {
   TT_LOWER = 0x02,
   TT_UPPER = 0x03,
   DEPTH_MASK = ((1 << 6) - 1),
+  // Bit 5 of flag_and_depth tags entries proved purely from terminal positions
+  // (valid at any depth), while bits [4:0] retain the actual search depth
+  // (MAX_SEARCH_DEPTH <= 31) so eviction preserves deep pure subtrees.
+  TT_PURE_BIT = (1 << 5),
+  TT_PURE_DEPTH_MASK = (TT_PURE_BIT - 1),
   // ABDADA nproc table: use a smaller table than TT to reduce memory and
   // improve cache locality. Collisions just cause extra deferrals.
   NPROC_SIZE_POWER = 18, // 2^18 = 256K entries
@@ -66,6 +71,14 @@ inline static uint8_t ttentry_flag(TTEntry t) { return t.flag_and_depth >> 6; }
 
 inline static uint8_t ttentry_depth(TTEntry t) {
   return t.flag_and_depth & DEPTH_MASK;
+}
+
+inline static bool ttentry_is_pure(TTEntry t) {
+  return (t.flag_and_depth & TT_PURE_BIT) != 0;
+}
+
+inline static uint8_t ttentry_search_depth(TTEntry t) {
+  return t.flag_and_depth & TT_PURE_DEPTH_MASK;
 }
 
 inline static int16_t ttentry_score(TTEntry t) { return t.score; }
@@ -285,50 +298,99 @@ static inline TTEntry transposition_table_lookup(TranspositionTable *tt,
   return e;
 }
 
-static inline void transposition_table_store(TranspositionTable *tt,
-                                             uint64_t zval, TTEntry tentry) {
+static inline int tt_entry_eviction_rank(TTEntry entry) {
+  const int search_depth = (int)ttentry_search_depth(entry);
+  // Pure entries hold terminal proofs valid at every depth, so rank them above
+  // shallow heuristic entries while still scaling by search effort (depth).
+  // Impure depth d has rank 1 + 2*d; pure depth d has rank 4 + 2*d (strictly
+  // above impure d and d+1).
+  return 1 + (2 * search_depth) + (ttentry_is_pure(entry) ? 3 : 0);
+}
+
+static inline bool tt_should_preserve_existing(TTEntry existing,
+                                               TTEntry incoming) {
+  const bool old_pure = ttentry_is_pure(existing);
+  const bool new_pure = ttentry_is_pure(incoming);
+  if (old_pure != new_pure) {
+    // Never let a heuristic entry clobber a terminal proof.
+    return old_pure;
+  }
+  const uint8_t old_flag = ttentry_flag(existing);
+  const uint8_t new_flag = ttentry_flag(incoming);
+  if (old_pure) {
+    if (old_flag == TT_EXACT && new_flag != TT_EXACT) {
+      return true;
+    }
+    if (old_flag != TT_EXACT && new_flag == TT_EXACT) {
+      return false;
+    }
+    return ttentry_search_depth(existing) > ttentry_search_depth(incoming);
+  }
+  const uint8_t old_depth = ttentry_search_depth(existing);
+  const uint8_t new_depth = ttentry_search_depth(incoming);
+  if (old_depth != new_depth) {
+    return old_depth > new_depth;
+  }
+  return old_flag == TT_EXACT && new_flag != TT_EXACT;
+}
+
+static inline void transposition_table_store_internal(TranspositionTable *tt,
+                                                      uint64_t zval,
+                                                      TTEntry tentry,
+                                                      bool prefer_deeper) {
   const uint64_t bucket = zval & tt->bucket_mask;
   // Store the low 40 bits of the hash that remains after removing the index.
   const uint64_t stored_hash = (zval >> tt->index_bits) & TT_STORED_HASH_MASK;
   tentry.top_4_bytes = (uint32_t)(stored_hash >> 8);
   tentry.fifth_byte = (uint8_t)(stored_hash & 0xFF);
-  TT_STAT(atomic_fetch_add(&tt->created, 1));
 
   _Atomic uint64_t *slots = &tt->table[bucket * TT_BUCKET_SIZE * 2];
   // Replace, in order of preference: the entry for this position, an empty
-  // slot, the shallowest entry.
-  int victim = 0;
+  // slot, the lowest-ranked entry. Start the scan from a hash-derived slot so
+  // equal-rank ties rotate across all ways instead of thrashing slot 0.
+  const int start_slot = (int)((zval >> 56) & (TT_BUCKET_SIZE - 1));
+  int victim_slot = start_slot;
   int victim_rank = INT32_MAX;
-  for (int i = 0; i < TT_BUCKET_SIZE; i++) {
-    TTEntry entry = tt_load_slot(&slots[i * 2]);
+  for (int offset = 0; offset < TT_BUCKET_SIZE; offset++) {
+    const int slot_idx = (start_slot + offset) & (TT_BUCKET_SIZE - 1);
+    const TTEntry entry = tt_load_slot(&slots[slot_idx * 2]);
     int rank;
     if (ttentry_valid(entry)) {
       if (ttentry_stored_hash(entry) == stored_hash) {
-        victim = i;
+        if (prefer_deeper && tt_should_preserve_existing(entry, tentry)) {
+          return;
+        }
+        victim_slot = slot_idx;
         break;
       }
-      rank = 1 + ttentry_depth(entry);
-      // A pure entry (depth DEPTH_MASK) comes from a subtree that reached only
-      // terminal positions, which is cheap to search again, so it is replaced
-      // before any entry that records real search effort.
-      if (ttentry_depth(entry) == DEPTH_MASK) {
-        rank = 1;
-      }
+      rank = tt_entry_eviction_rank(entry);
     } else {
       rank = 0;
     }
     if (rank < victim_rank) {
       victim_rank = rank;
-      victim = i;
+      victim_slot = slot_idx;
     }
   }
 
+  TT_STAT(atomic_fetch_add(&tt->created, 1));
   uint64_t key_half;
   memcpy(&key_half, &tentry, 8);
-  _Atomic uint64_t *slot = &slots[victim * 2];
+  _Atomic uint64_t *slot = &slots[victim_slot * 2];
   atomic_store_explicit(&slot[0], key_half ^ tentry.tiny_move,
                         memory_order_relaxed);
   atomic_store_explicit(&slot[1], tentry.tiny_move, memory_order_relaxed);
+}
+
+static inline void transposition_table_store(TranspositionTable *tt,
+                                             uint64_t zval, TTEntry tentry) {
+  transposition_table_store_internal(tt, zval, tentry, false);
+}
+
+static inline void
+transposition_table_store_prefer_deeper(TranspositionTable *tt, uint64_t zval,
+                                        TTEntry tentry) {
+  transposition_table_store_internal(tt, zval, tentry, true);
 }
 
 static inline void transposition_table_destroy(TranspositionTable *tt) {
