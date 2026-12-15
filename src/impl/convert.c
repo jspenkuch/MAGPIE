@@ -288,7 +288,7 @@ void convert_from_text_with_dwl(const LetterDistribution *ld,
     if (!error_stack_is_empty(error_stack)) {
       return;
     }
-    WMP *wmp = make_wmp_from_words(strings, ld, num_threads);
+    WMP *wmp = make_wmp_from_words_no_index(strings, ld, num_threads);
     wmp_write_to_file(wmp, wmp_output_filename, error_stack);
     if (!error_stack_is_empty(error_stack)) {
       error_stack_push(
@@ -408,7 +408,7 @@ void convert_with_names(const LetterDistribution *ld,
       char *wmp_output_filename = data_filepaths_get_writable_filename(
           data_paths, output_name, DATA_FILEPATH_TYPE_WORDMAP, error_stack);
       if (error_stack_is_empty(error_stack)) {
-        WMP *wmp = make_wmp_from_kwg(kwg, ld, num_threads);
+        WMP *wmp = make_wmp_from_kwg_no_index(kwg, ld, num_threads);
         wmp_write_to_file(wmp, wmp_output_filename, error_stack);
         if (!error_stack_is_empty(error_stack)) {
           error_stack_push(

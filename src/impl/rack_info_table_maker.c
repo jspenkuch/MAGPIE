@@ -14,18 +14,23 @@
 #include "../ent/equity.h"
 #include "../ent/klv.h"
 #include "../ent/kwg.h"
-#include "../ent/leave_map.h"
 #include "../ent/letter_distribution.h"
-#include "../ent/rack.h"
 #include "../ent/rack_info_table.h"
 #include "../ent/wmp.h"
 #include "../util/io_util.h"
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-// Minimum number of hash buckets
-enum { RIT_MIN_BUCKETS = 16 };
+// Minimum number of hash buckets and builder tuning constants
+enum {
+  RIT_MIN_BUCKETS = 16,
+  RIT_PHASE1_CHUNK_SIZE = 256,
+  RIT_SUBRACK_WMP_NP_EXISTS_BIT = 1U,
+};
 
 static inline uint32_t next_power_of_2(uint32_t n) {
   if (n == 0) {
@@ -40,17 +45,27 @@ static inline uint32_t next_power_of_2(uint32_t n) {
   return n + 1;
 }
 
-static inline int rit_maker_popcount(unsigned int x) {
-#if defined(__has_builtin) && __has_builtin(__builtin_popcount)
-  return __builtin_popcount(x);
+static inline int rit_maker_ctz32(uint32_t x) {
+#if defined(__has_builtin) && __has_builtin(__builtin_ctz)
+  return __builtin_ctz(x);
 #else
-  int count = 0;
-  while (x) {
-    x &= x - 1;
-    count++;
+  int bit_idx = 0;
+  while ((x & 1U) == 0U) {
+    x >>= 1;
+    bit_idx++;
   }
-  return count;
+  return bit_idx;
 #endif
+}
+
+static inline uint32_t rit_cap_mask(int cap) {
+  if (cap <= 1) {
+    return 0U;
+  }
+  if (cap >= BIT_RACK_MAX_ALPHABET_SIZE) {
+    return ~1U;
+  }
+  return ((1U << cap) - 1U) & ~1U;
 }
 
 // ============================================================================
@@ -123,6 +138,665 @@ static void enumerate_racks_recursive(const LetterDistribution *ld, int ld_size,
   }
 }
 
+static inline bool rit_bit_rack_is_empty(const BitRack *bit_rack) {
+  return (bit_rack_get_low_64(bit_rack) | bit_rack_get_high_64(bit_rack)) ==
+         0ULL;
+}
+
+static inline uint32_t rit_open_addr_capacity(uint32_t num_entries) {
+  // Maintain <= 75% load factor with at least one guaranteed empty slot.
+  uint32_t capacity = next_power_of_2(num_entries + num_entries / 3U + 1U);
+  if (capacity < RIT_MIN_BUCKETS) {
+    capacity = RIT_MIN_BUCKETS;
+  }
+  return capacity;
+}
+
+static Equity klv_get_bit_rack_leave_value(const KLV *klv,
+                                           const BitRack *bit_rack,
+                                           int ld_size) {
+  uint32_t node_index = kwg_get_dawg_root_node_index(klv_get_kwg(klv));
+  uint32_t word_index = 0;
+  uint64_t low = bit_rack_get_low_64(bit_rack);
+  uint64_t high = bit_rack_get_high_64(bit_rack);
+  const int low_limit = ld_size < 16 ? ld_size : 16;
+  for (int ml = 0; low != 0ULL && ml < low_limit; ml++) {
+    const int count = (int)(low & 0xFU);
+    low >>= BIT_RACK_BITS_PER_LETTER;
+    for (int tile_idx = 0; tile_idx < count; tile_idx++) {
+      uint32_t sibling_word_index;
+      node_index = increment_node_to_ml(klv, node_index, word_index,
+                                        &sibling_word_index, (MachineLetter)ml);
+      word_index = sibling_word_index;
+      uint32_t child_word_index;
+      node_index = follow_arc(klv, node_index, word_index, &child_word_index);
+      word_index = child_word_index;
+      if (word_index == KLV_UNFOUND_INDEX) {
+        return 0;
+      }
+    }
+  }
+  for (int ml = 16; high != 0ULL && ml < ld_size; ml++) {
+    const int count = (int)(high & 0xFU);
+    high >>= BIT_RACK_BITS_PER_LETTER;
+    for (int tile_idx = 0; tile_idx < count; tile_idx++) {
+      uint32_t sibling_word_index;
+      node_index = increment_node_to_ml(klv, node_index, word_index,
+                                        &sibling_word_index, (MachineLetter)ml);
+      word_index = sibling_word_index;
+      uint32_t child_word_index;
+      node_index = follow_arc(klv, node_index, word_index, &child_word_index);
+      word_index = child_word_index;
+      if (word_index == KLV_UNFOUND_INDEX) {
+        return 0;
+      }
+    }
+  }
+  if (word_index == KLV_UNFOUND_INDEX) {
+    return 0;
+  }
+  return klv_get_indexed_leave_value(klv, word_index - 1U);
+}
+
+// ============================================================================
+// Precomputed per-subrack cache (sizes 1..RACK_SIZE-1) and fast pt_mask
+//
+// Each canonical subrack of size 1..RACK_SIZE-1 is shared across hundreds to
+// thousands of full racks. Precomputing (np_exists, pt_mask, leave_value) once
+// per unique subrack in a single-indirection open-addressing flat hash table
+// eliminates both redundant WMP probes and redundant KLV DAWG walks during
+// per-rack entry computation.
+// ============================================================================
+
+typedef struct SubrackWmpSlot {
+  BitRack subrack;
+  // Bit 0: nonplaythrough word exists for this subrack (played_size).
+  // Bits 1..cap-1: playthrough mask for word_length = played_size + 1
+  // (0 when played_size < playthrough_min_played_size or wmp == NULL).
+  uint32_t info;
+  // KLV leave value for this subrack (fits in the 4-byte alignment padding).
+  Equity leave_value;
+} SubrackWmpSlot;
+
+typedef struct SubrackWmpTable {
+  SubrackWmpSlot *slots;
+  uint32_t capacity;
+  uint32_t mask;
+} SubrackWmpTable;
+
+// Compute the bitmask of concrete letters ml in [1, cap - 1] such that
+// (bit_rack + ml) anagrams to a valid word of length word_length.
+static uint32_t compute_subrack_pt_mask(const WMP *wmp, const BitRack *bit_rack,
+                                        int word_length, int cap) {
+  if (word_length < MINIMUM_WORD_LENGTH || word_length > BOARD_DIM ||
+      cap <= 1) {
+    return 0U;
+  }
+  const uint32_t cap_mask = rit_cap_mask(cap);
+  const int num_blanks = bit_rack_get_letter(bit_rack, BLANK_MACHINE_LETTER);
+  if (num_blanks == 0) {
+    // 0 blanks: (bit_rack + ml) exists iff (bit_rack + BLANK) is in
+    // blank_map_entries with bit ml set in blank_letters.
+    BitRack query = *bit_rack;
+    bit_rack_add_letter(&query, BLANK_MACHINE_LETTER);
+    const WMPEntry *blank_entry = wmp_get_word_entry(wmp, &query, word_length);
+    if (blank_entry == NULL) {
+      return 0U;
+    }
+    return blank_entry->blank_letters & cap_mask;
+  }
+  if (num_blanks == 1) {
+    // 1 blank: gate with a single 2-blank lookup (bit_rack + BLANK). Note
+    // that double_blank_map_entries stores only first_blank_letters
+    // (ml1 <= ml2), NOT all completing letters. For each ml1 in
+    // first_blank_letters (< cap), look up (bit_rack + ml1) in
+    // blank_map_entries and union {ml1} | second_blanks.
+    BitRack query = *bit_rack;
+    bit_rack_add_letter(&query, BLANK_MACHINE_LETTER);
+    const WMPEntry *dbl_entry = wmp_get_word_entry(wmp, &query, word_length);
+    if (dbl_entry == NULL) {
+      return 0U;
+    }
+    uint32_t first_blanks = dbl_entry->first_blank_letters & cap_mask;
+    uint32_t result = first_blanks;
+    const WMPForLength *wfl = &wmp->wfls[word_length];
+    while (first_blanks != 0U && (result & cap_mask) != cap_mask) {
+      const MachineLetter ml1 = (MachineLetter)rit_maker_ctz32(first_blanks);
+      first_blanks &= first_blanks - 1U;
+      BitRack one_blank_query = *bit_rack;
+      bit_rack_add_letter(&one_blank_query, ml1);
+      const WMPEntry *blank_entry =
+          wfl_get_present_blank_entry(wfl, &one_blank_query);
+      if (blank_entry != NULL) {
+        result |= blank_entry->blank_letters;
+      }
+    }
+    return result & cap_mask;
+  }
+  if (num_blanks == 2) {
+    uint32_t bitmask = 0U;
+    for (int ml_candidate = 1; ml_candidate < cap; ml_candidate++) {
+      BitRack query = *bit_rack;
+      bit_rack_add_letter(&query, (MachineLetter)ml_candidate);
+      if (wmp_get_word_entry(wmp, &query, word_length) != NULL) {
+        bitmask |= (1U << ml_candidate);
+      }
+    }
+    return bitmask;
+  }
+  return 0U;
+}
+
+static SubrackWmpTable *
+subrack_wmp_table_create_skeleton(const LetterDistribution *ld,
+                                  int subrack_size) {
+  SubrackWmpTable *table =
+      (SubrackWmpTable *)calloc_or_die(1, sizeof(SubrackWmpTable));
+  uint32_t total = 0;
+  count_racks_recursive(ld, ld_get_size(ld), 0, subrack_size, &total);
+  const uint32_t capacity = rit_open_addr_capacity(total);
+  table->capacity = capacity;
+  table->mask = capacity - 1U;
+  table->slots =
+      (SubrackWmpSlot *)calloc_or_die((size_t)capacity, sizeof(SubrackWmpSlot));
+  if (total == 0) {
+    return table;
+  }
+
+  BitRack *all_subracks = malloc_or_die((size_t)total * sizeof(BitRack));
+  BitRack current = bit_rack_create_empty();
+  uint32_t fill_index = 0;
+  enumerate_racks_recursive(ld, ld_get_size(ld), 0, subrack_size, &current,
+                            all_subracks, &fill_index);
+
+  const uint32_t mask = table->mask;
+  for (uint32_t subrack_idx = 0; subrack_idx < total; subrack_idx++) {
+    uint32_t slot_idx =
+        (uint32_t)(bit_rack_mix_to_64(&all_subracks[subrack_idx]) & mask);
+    while (!rit_bit_rack_is_empty(&table->slots[slot_idx].subrack)) {
+      slot_idx = (slot_idx + 1U) & mask;
+    }
+    table->slots[slot_idx].subrack = all_subracks[subrack_idx];
+  }
+
+  free(all_subracks);
+  return table;
+}
+
+static void subrack_wmp_table_destroy(SubrackWmpTable *table) {
+  if (table == NULL) {
+    return;
+  }
+  free(table->slots);
+  free(table);
+}
+
+static inline const SubrackWmpSlot *
+subrack_wmp_table_lookup(const SubrackWmpTable *table, const BitRack *subrack) {
+  const uint32_t mask = table->mask;
+  uint32_t slot_idx = (uint32_t)(bit_rack_mix_to_64(subrack) & mask);
+  while (true) {
+    const SubrackWmpSlot *slot = &table->slots[slot_idx];
+    if (bit_rack_equals(&slot->subrack, subrack)) {
+      return slot;
+    }
+    if (rit_bit_rack_is_empty(&slot->subrack)) {
+      return NULL;
+    }
+    slot_idx = (slot_idx + 1U) & mask;
+  }
+}
+
+typedef struct {
+  SubrackWmpTable *const *tables;
+  const KLV *klv;
+  const WMP *wmp;
+  int ld_size;
+  int cap;
+  uint8_t playthrough_min_played_size;
+  int thread_idx;
+  int num_threads;
+} SubrackWmpPopulateArg;
+
+static void *populate_subrack_wmp_tables_thread(void *arg) {
+  const SubrackWmpPopulateArg *pop_arg = (const SubrackWmpPopulateArg *)arg;
+  const uint32_t num_threads = (uint32_t)pop_arg->num_threads;
+  const uint32_t tid = (uint32_t)pop_arg->thread_idx;
+  for (int subrack_size = 1; subrack_size < RACK_SIZE; subrack_size++) {
+    const SubrackWmpTable *table = pop_arg->tables[subrack_size];
+    if (table == NULL || table->capacity == 0) {
+      continue;
+    }
+    const uint32_t total = table->capacity;
+    const uint32_t chunk = total / num_threads;
+    const uint32_t remainder = total % num_threads;
+    const uint32_t start = tid * chunk + (tid < remainder ? tid : remainder);
+    const uint32_t end = start + chunk + (tid < remainder ? 1U : 0U);
+
+    const bool check_np = pop_arg->wmp != NULL &&
+                          subrack_size >= MINIMUM_WORD_LENGTH &&
+                          subrack_size <= BOARD_DIM;
+    const int word_length = subrack_size + 1;
+    const bool check_pt =
+        pop_arg->wmp != NULL &&
+        subrack_size >= (int)pop_arg->playthrough_min_played_size &&
+        word_length >= MINIMUM_WORD_LENGTH && word_length <= BOARD_DIM;
+
+    for (uint32_t slot_idx = start; slot_idx < end; slot_idx++) {
+      SubrackWmpSlot *slot = &table->slots[slot_idx];
+      if (rit_bit_rack_is_empty(&slot->subrack)) {
+        continue;
+      }
+      slot->leave_value = klv_get_bit_rack_leave_value(
+          pop_arg->klv, &slot->subrack, pop_arg->ld_size);
+      uint32_t info = 0U;
+      if (check_np && wmp_get_word_entry(pop_arg->wmp, &slot->subrack,
+                                         subrack_size) != NULL) {
+        info |= RIT_SUBRACK_WMP_NP_EXISTS_BIT;
+      }
+      if (check_pt) {
+        info |= compute_subrack_pt_mask(pop_arg->wmp, &slot->subrack,
+                                        word_length, pop_arg->cap);
+      }
+      slot->info = info;
+    }
+  }
+  return NULL;
+}
+
+static void build_subrack_wmp_tables(SubrackWmpTable *tables[RACK_SIZE],
+                                     const KLV *klv, const WMP *wmp,
+                                     const LetterDistribution *ld,
+                                     uint8_t playthrough_min_played_size,
+                                     int num_threads) {
+  tables[0] = NULL;
+  for (int subrack_size = 1; subrack_size < RACK_SIZE; subrack_size++) {
+    tables[subrack_size] = subrack_wmp_table_create_skeleton(ld, subrack_size);
+  }
+  const int ld_size = ld_get_size(ld);
+  const int cap = ld_size < BIT_RACK_MAX_ALPHABET_SIZE
+                      ? ld_size
+                      : BIT_RACK_MAX_ALPHABET_SIZE;
+
+  if (num_threads <= 1) {
+    SubrackWmpPopulateArg arg = {
+        .tables = tables,
+        .klv = klv,
+        .wmp = wmp,
+        .ld_size = ld_size,
+        .cap = cap,
+        .playthrough_min_played_size = playthrough_min_played_size,
+        .thread_idx = 0,
+        .num_threads = 1,
+    };
+    populate_subrack_wmp_tables_thread(&arg);
+  } else {
+    cpthread_t *threads =
+        malloc_or_die((size_t)num_threads * sizeof(cpthread_t));
+    SubrackWmpPopulateArg *args =
+        malloc_or_die((size_t)num_threads * sizeof(SubrackWmpPopulateArg));
+    for (int thread_idx = 0; thread_idx < num_threads; thread_idx++) {
+      args[thread_idx] = (SubrackWmpPopulateArg){
+          .tables = tables,
+          .klv = klv,
+          .wmp = wmp,
+          .ld_size = ld_size,
+          .cap = cap,
+          .playthrough_min_played_size = playthrough_min_played_size,
+          .thread_idx = thread_idx,
+          .num_threads = num_threads,
+      };
+      cpthread_create(&threads[thread_idx], populate_subrack_wmp_tables_thread,
+                      &args[thread_idx]);
+    }
+    for (int thread_idx = 0; thread_idx < num_threads; thread_idx++) {
+      cpthread_join(threads[thread_idx]);
+    }
+    free(threads);
+    free(args);
+  }
+}
+
+// ============================================================================
+// Multi-playthrough bitvec Phase 1 temp tables (tp=6, tp=7)
+//
+// For each tp value N in {6, 7} we want, per blankless 7-tile rack R, a
+// length-indexed bitvec where bit L in slot k is set iff there exists a word
+// M of length (N + 1 + k) such that some N-tile subrack S of R satisfies
+// S ⊆ M and L ∈ (M - S).
+//
+// Phase 1 runs before Step 6: build blankless TempSubrackTables for N = 6, 7
+// and walk the WMP's blankless word_map_entries in parallel across
+// num_threads, ORing (M - S)'s letter mask into
+// TempSubrackTable[N][S].result[W - (N + 1)] atomically.
+//
+// Then Step 6 pulls read-only from TempSubrackTable[1] (tp=7, 1 lookup for R)
+// and TempSubrackTable[0] (tp=6, <= 7 lookups for R - {ml}) directly inside
+// compute_entry_for_rack while `entry` is hot in L1 cache.
+// ============================================================================
+
+typedef struct TempSubrackEntry {
+  BitRack subrack;
+  // Per-length bitvec slots, sized for the largest tp range (tp=6). For
+  // tp=7 the unused tail slots stay at 0.
+  _Atomic uint32_t result[RIT_MULTI_PT_TP6_NUM_WORD_LENGTHS];
+} TempSubrackEntry;
+
+typedef struct TempSubrackTable {
+  TempSubrackEntry *slots;
+  uint32_t capacity;
+  uint32_t mask;
+} TempSubrackTable;
+
+// Build an open-addressing flat hash table of every blankless canonical
+// N-tile multiset allowed by the LD. Each occupied slot has a zero-initialised
+// `result[NUM_LENGTHS]` ready for the per-word atomic OR pass.
+static TempSubrackTable *temp_subrack_table_create(const LetterDistribution *ld,
+                                                   int subrack_size) {
+  TempSubrackTable *table =
+      (TempSubrackTable *)calloc_or_die(1, sizeof(TempSubrackTable));
+  uint32_t total = 0;
+  count_racks_recursive(ld, ld_get_size(ld), 1, subrack_size, &total);
+  const uint32_t capacity = rit_open_addr_capacity(total);
+  table->capacity = capacity;
+  table->mask = capacity - 1U;
+  table->slots = (TempSubrackEntry *)calloc_or_die((size_t)capacity,
+                                                   sizeof(TempSubrackEntry));
+  if (total == 0) {
+    return table;
+  }
+
+  BitRack *all_subracks = malloc_or_die((size_t)total * sizeof(BitRack));
+  BitRack current = bit_rack_create_empty();
+  uint32_t fill_index = 0;
+  enumerate_racks_recursive(ld, ld_get_size(ld), 1, subrack_size, &current,
+                            all_subracks, &fill_index);
+
+  const uint32_t mask = table->mask;
+  for (uint32_t subrack_idx = 0; subrack_idx < total; subrack_idx++) {
+    uint32_t slot_idx =
+        (uint32_t)(bit_rack_mix_to_64(&all_subracks[subrack_idx]) & mask);
+    while (!rit_bit_rack_is_empty(&table->slots[slot_idx].subrack)) {
+      slot_idx = (slot_idx + 1U) & mask;
+    }
+    TempSubrackEntry *entry = &table->slots[slot_idx];
+    entry->subrack = all_subracks[subrack_idx];
+    for (int slot_word_idx = 0;
+         slot_word_idx < RIT_MULTI_PT_TP6_NUM_WORD_LENGTHS; slot_word_idx++) {
+      atomic_init(&entry->result[slot_word_idx], 0U);
+    }
+  }
+  free(all_subracks);
+  return table;
+}
+
+static void temp_subrack_table_destroy(TempSubrackTable *table) {
+  if (table == NULL) {
+    return;
+  }
+  free(table->slots);
+  free(table);
+}
+
+// Look up the entry for `subrack` in `table`, or NULL if not present.
+static inline TempSubrackEntry *
+temp_subrack_table_lookup(const TempSubrackTable *table,
+                          const BitRack *subrack) {
+  const uint32_t mask = table->mask;
+  uint32_t slot_idx = (uint32_t)(bit_rack_mix_to_64(subrack) & mask);
+  while (true) {
+    TempSubrackEntry *entry = &table->slots[slot_idx];
+    if (bit_rack_equals(&entry->subrack, subrack)) {
+      return entry;
+    }
+    if (rit_bit_rack_is_empty(&entry->subrack)) {
+      return NULL;
+    }
+    slot_idx = (slot_idx + 1U) & mask;
+  }
+}
+
+// Configuration for one tp level. Encapsulates everything that varies
+// between tp=6 and tp=7 so the OR machinery below can be written once.
+typedef struct {
+  int subrack_size; // 6 or 7
+  int min_word_length;
+  int num_word_lengths;
+  int max_word_length;
+} MultiPtTpConfig;
+
+static const MultiPtTpConfig MULTI_PT_TP_CONFIGS[2] = {
+    {RACK_SIZE - 1, RIT_MULTI_PT_TP6_MIN_WORD_LENGTH,
+     RIT_MULTI_PT_TP6_NUM_WORD_LENGTHS, RIT_MULTI_PT_TP6_MAX_WORD_LENGTH},
+    {RACK_SIZE, RIT_MULTI_PT_TP7_MIN_WORD_LENGTH,
+     RIT_MULTI_PT_TP7_NUM_WORD_LENGTHS, RIT_MULTI_PT_TP7_MAX_WORD_LENGTH},
+};
+enum { NUM_MULTI_PT_TP_CONFIGS = 2 };
+
+typedef struct {
+  const MachineLetter *present_mls;
+  const uint8_t *present_counts;
+  const uint8_t *suffix_total;
+  const BitRack *suffix_bit_rack;
+  const uint32_t *suffix_mask;
+  int num_present;
+  int len_idx;
+  TempSubrackTable *temp_table;
+} SubmultisetWalkState;
+
+static inline void submultiset_walk_emit(const SubmultisetWalkState *state,
+                                         const BitRack *subrack,
+                                         uint32_t remaining_mask) {
+  TempSubrackEntry *entry =
+      temp_subrack_table_lookup(state->temp_table, subrack);
+  if (entry != NULL) {
+    const uint32_t current = atomic_load_explicit(
+        &entry->result[state->len_idx], memory_order_relaxed);
+    if ((current & remaining_mask) != remaining_mask) {
+      atomic_fetch_or_explicit(&entry->result[state->len_idx], remaining_mask,
+                               memory_order_relaxed);
+    }
+  }
+}
+
+// Recursively enumerate every k-tile submultiset S of the word's present
+// distinct letters (<= 15), maintaining BitRack S and the remaining-letter
+// mask (M - S) incrementally. At each leaf, atomically OR remaining_mask into
+// temp_table[S].result[len_idx].
+static void submultiset_walk_recursive(const SubmultisetWalkState *state,
+                                       int present_idx, int tiles_remaining,
+                                       BitRack subrack,
+                                       uint32_t remaining_mask) {
+  if (tiles_remaining == 0) {
+    submultiset_walk_emit(state, &subrack, remaining_mask);
+    return;
+  }
+  if (present_idx >= state->num_present) {
+    return;
+  }
+  if (tiles_remaining == (int)state->suffix_total[present_idx]) {
+    bit_rack_add_bit_rack(&subrack, &state->suffix_bit_rack[present_idx]);
+    submultiset_walk_emit(state, &subrack,
+                          remaining_mask & ~state->suffix_mask[present_idx]);
+    return;
+  }
+  if (tiles_remaining == 1) {
+    for (int idx = present_idx; idx < state->num_present; idx++) {
+      const MachineLetter ml = state->present_mls[idx];
+      BitRack leaf_subrack = subrack;
+      bit_rack_add_letter(&leaf_subrack, ml);
+      const uint32_t leaf_mask = state->present_counts[idx] == 1
+                                     ? (remaining_mask & ~(1U << ml))
+                                     : remaining_mask;
+      submultiset_walk_emit(state, &leaf_subrack, leaf_mask);
+    }
+    return;
+  }
+  const MachineLetter ml = state->present_mls[present_idx];
+  const int count = (int)state->present_counts[present_idx];
+  const int rem_after = (int)state->suffix_total[present_idx + 1];
+  const int min_take =
+      tiles_remaining > rem_after ? tiles_remaining - rem_after : 0;
+  const int max_take = count < tiles_remaining ? count : tiles_remaining;
+
+  BitRack next_subrack = subrack;
+  if (min_take > 0) {
+    bit_rack_set_letter_count(&next_subrack, ml, (uint8_t)min_take);
+  }
+  for (int take = min_take; take <= max_take; take++) {
+    const uint32_t next_mask =
+        take == count ? (remaining_mask & ~(1U << ml)) : remaining_mask;
+    submultiset_walk_recursive(state, present_idx + 1, tiles_remaining - take,
+                               next_subrack, next_mask);
+    if (take < max_take) {
+      bit_rack_add_letter(&next_subrack, ml);
+    }
+  }
+}
+
+typedef struct {
+  const WMP *wmp;
+  TempSubrackTable *temp_tables[NUM_MULTI_PT_TP_CONFIGS];
+  _Atomic uint32_t next_wmp_idx[BOARD_DIM + 1];
+} Phase1Shared;
+
+static void *phase1_accumulate_thread(void *arg) {
+  Phase1Shared *shared = (Phase1Shared *)arg;
+  const int min_word_length = RIT_MULTI_PT_TP6_MIN_WORD_LENGTH;
+  const int max_word_length = RIT_MULTI_PT_TP7_MAX_WORD_LENGTH;
+
+  for (int word_length = min_word_length; word_length <= max_word_length;
+       word_length++) {
+    if (word_length > shared->wmp->board_dim) {
+      break;
+    }
+    const WMPForLength *wfl = &shared->wmp->wfls[word_length];
+    const uint32_t num_entries = wfl->num_word_entries;
+    if (num_entries == 0) {
+      continue;
+    }
+    while (true) {
+      const uint32_t start = atomic_fetch_add_explicit(
+          &shared->next_wmp_idx[word_length], RIT_PHASE1_CHUNK_SIZE,
+          memory_order_relaxed);
+      if (start >= num_entries) {
+        break;
+      }
+      const uint32_t remaining = num_entries - start;
+      const uint32_t end = start + (remaining < RIT_PHASE1_CHUNK_SIZE
+                                        ? remaining
+                                        : RIT_PHASE1_CHUNK_SIZE);
+
+      for (uint32_t wmp_idx = start; wmp_idx < end; wmp_idx++) {
+        const WMPEntry *wmp_entry = &wfl->word_map_entries[wmp_idx];
+        const BitRack word_bit_rack = wmp_entry_read_bit_rack(wmp_entry);
+        if (bit_rack_get_letter(&word_bit_rack, BLANK_MACHINE_LETTER) != 0) {
+          continue;
+        }
+
+        MachineLetter present_mls[BIT_RACK_MAX_ALPHABET_SIZE];
+        uint8_t present_counts[BIT_RACK_MAX_ALPHABET_SIZE];
+        uint8_t suffix_total[BIT_RACK_MAX_ALPHABET_SIZE + 1];
+        BitRack suffix_bit_rack[BIT_RACK_MAX_ALPHABET_SIZE + 1];
+        uint32_t suffix_mask[BIT_RACK_MAX_ALPHABET_SIZE + 1];
+        int num_present = 0;
+
+        uint64_t half =
+            bit_rack_get_low_64(&word_bit_rack) >> BIT_RACK_BITS_PER_LETTER;
+        for (int ml = 1; half != 0ULL && ml < 16; ml++) {
+          const uint8_t count = (uint8_t)(half & 0xFU);
+          if (count != 0U) {
+            present_mls[num_present] = (MachineLetter)ml;
+            present_counts[num_present] = count;
+            num_present++;
+          }
+          half >>= BIT_RACK_BITS_PER_LETTER;
+        }
+        half = bit_rack_get_high_64(&word_bit_rack);
+        for (int ml = 16; half != 0ULL && ml < BIT_RACK_MAX_ALPHABET_SIZE;
+             ml++) {
+          const uint8_t count = (uint8_t)(half & 0xFU);
+          if (count != 0U) {
+            present_mls[num_present] = (MachineLetter)ml;
+            present_counts[num_present] = count;
+            num_present++;
+          }
+          half >>= BIT_RACK_BITS_PER_LETTER;
+        }
+
+        suffix_total[num_present] = 0;
+        suffix_bit_rack[num_present] = bit_rack_create_empty();
+        suffix_mask[num_present] = 0U;
+        for (int idx = num_present - 1; idx >= 0; idx--) {
+          suffix_total[idx] =
+              (uint8_t)(suffix_total[idx + 1] + present_counts[idx]);
+          suffix_bit_rack[idx] = suffix_bit_rack[idx + 1];
+          bit_rack_set_letter_count(&suffix_bit_rack[idx], present_mls[idx],
+                                    present_counts[idx]);
+          suffix_mask[idx] =
+              suffix_mask[idx + 1] | (1U << present_mls[idx]);
+        }
+
+        const BitRack empty_subrack = bit_rack_create_empty();
+        const uint32_t full_letter_mask = suffix_mask[0];
+        for (int cfg_idx = 0; cfg_idx < NUM_MULTI_PT_TP_CONFIGS; cfg_idx++) {
+          const MultiPtTpConfig *cfg = &MULTI_PT_TP_CONFIGS[cfg_idx];
+          if (word_length < cfg->min_word_length ||
+              word_length > cfg->max_word_length ||
+              cfg->subrack_size > (int)suffix_total[0]) {
+            continue;
+          }
+          const SubmultisetWalkState state = {
+              .present_mls = present_mls,
+              .present_counts = present_counts,
+              .suffix_total = suffix_total,
+              .suffix_bit_rack = suffix_bit_rack,
+              .suffix_mask = suffix_mask,
+              .num_present = num_present,
+              .len_idx = word_length - cfg->min_word_length,
+              .temp_table = shared->temp_tables[cfg_idx],
+          };
+          submultiset_walk_recursive(&state, 0, cfg->subrack_size,
+                                     empty_subrack, full_letter_mask);
+        }
+      }
+    }
+  }
+  return NULL;
+}
+
+static void build_multi_pt_temp_tables(
+    const WMP *wmp, const LetterDistribution *ld, int num_threads,
+    TempSubrackTable *temp_tables[NUM_MULTI_PT_TP_CONFIGS]) {
+  for (int cfg_idx = 0; cfg_idx < NUM_MULTI_PT_TP_CONFIGS; cfg_idx++) {
+    const MultiPtTpConfig *cfg = &MULTI_PT_TP_CONFIGS[cfg_idx];
+    temp_tables[cfg_idx] = temp_subrack_table_create(ld, cfg->subrack_size);
+  }
+
+  Phase1Shared shared;
+  shared.wmp = wmp;
+  for (int cfg_idx = 0; cfg_idx < NUM_MULTI_PT_TP_CONFIGS; cfg_idx++) {
+    shared.temp_tables[cfg_idx] = temp_tables[cfg_idx];
+  }
+  for (int len = 0; len <= BOARD_DIM; len++) {
+    atomic_init(&shared.next_wmp_idx[len], 0U);
+  }
+
+  if (num_threads <= 1) {
+    phase1_accumulate_thread(&shared);
+  } else {
+    cpthread_t *threads =
+        malloc_or_die((size_t)num_threads * sizeof(cpthread_t));
+    for (int thread_idx = 0; thread_idx < num_threads; thread_idx++) {
+      cpthread_create(&threads[thread_idx], phase1_accumulate_thread, &shared);
+    }
+    for (int thread_idx = 0; thread_idx < num_threads; thread_idx++) {
+      cpthread_join(threads[thread_idx]);
+    }
+    free(threads);
+  }
+}
+
 // ============================================================================
 // Per-rack entry computation
 //
@@ -139,15 +813,17 @@ static void enumerate_racks_recursive(const LetterDistribution *ld, int ld_size,
 // ============================================================================
 
 typedef struct {
-  const KLV *klv;
-  const WMP *wmp;
-  const LetterDistribution *ld;
-  int ld_size;
-  uint8_t playthrough_min_played_size;
-  // Mutable state, updated as we recurse into a single rack.
-  Rack *player_rack;
-  Rack *leave;
-  LeaveMap *leave_map;
+  uint8_t leave_idx;
+  uint8_t leave_size;
+} NonplaythroughHit;
+
+typedef struct {
+  const SubrackWmpTable *const *subrack_wmp_tables;
+  MachineLetter present_mls[RACK_SIZE];
+  uint8_t present_counts[RACK_SIZE];
+  uint8_t present_base[RACK_SIZE];
+  uint8_t comp_counts[RACK_SIZE];
+  int num_present;
   RackInfoTableEntry *entry;
   // 32-bit leave values computed during recursion, packed to 24-bit at end.
   Equity leaves_temp[RACK_INFO_TABLE_LEAVES_PER_ENTRY];
@@ -156,204 +832,128 @@ typedef struct {
   Equity best_exchange_equity;
   int best_exchange_tiles_exchanged;
   MachineLetter best_exchange_strip[RACK_SIZE];
+  // Deferred nonplaythrough best-leave updates (resolved once leaves_temp is
+  // complete).
+  NonplaythroughHit np_hits[RACK_INFO_TABLE_LEAVES_PER_ENTRY];
+  int num_np_hits;
 } EntryComputeState;
 
-static void compute_entry_recursive(EntryComputeState *state,
-                                    uint32_t node_index, uint32_t word_index,
-                                    MachineLetter ml) {
-  const int ld_size = state->ld_size;
-  while (ml < ld_size && rack_get_letter(state->player_rack, ml) == 0) {
-    ml++;
-  }
-  if (ml == ld_size) {
-    const int played_size = rack_get_total_letters(state->player_rack);
-    if (played_size > 0) {
-      Equity value = 0;
-      if (word_index != KLV_UNFOUND_INDEX) {
-        value = klv_get_indexed_leave_value(state->klv, word_index - 1);
-      }
-      state->leaves_temp[state->leave_map->current_index] = value;
-      if (value < RACK_INFO_TABLE_LEAVE_MIN ||
-          value > RACK_INFO_TABLE_LEAVE_MAX) {
-        state->leave_out_of_range = true;
-      }
+// Enumerate every canonical proper non-empty submultiset S of the full rack R
+// (1 <= |S| <= RACK_SIZE - 1). One SubrackWmpTable lookup per S yields both
+// S's KLV leave value (when L = S, exchanged = R - S) and S's WMP
+// (np_exists, pt_mask) (when played = S, leave = R - S).
+static void compute_entry_subracks_recursive(EntryComputeState *state,
+                                             int present_idx,
+                                             BitRack sub_bit_rack, int sub_size,
+                                             int idx_as_leave,
+                                             int idx_comp_as_leave) {
+  if (present_idx == state->num_present) {
+    if (sub_size == 0 || sub_size == RACK_SIZE) {
+      return;
+    }
+    const SubrackWmpSlot *slot = subrack_wmp_table_lookup(
+        state->subrack_wmp_tables[sub_size], &sub_bit_rack);
+    if (slot == NULL) {
+      return;
+    }
 
-      // Update best_leaves per leave_size.
-      const int leave_size_for_best =
-          rit_maker_popcount((unsigned int)state->leave_map->current_index);
-      if (value > state->entry->best_leaves[leave_size_for_best]) {
-        state->entry->best_leaves[leave_size_for_best] = value;
-      }
+    // (a) Treat S as the leave (leave_size = sub_size, exchanged = R - S).
+    const Equity value = slot->leave_value;
+    state->leaves_temp[idx_as_leave] = value;
+    if (value < RACK_INFO_TABLE_LEAVE_MIN ||
+        value > RACK_INFO_TABLE_LEAVE_MAX) {
+      state->leave_out_of_range = true;
+    }
+    if (value > state->entry->best_leaves[sub_size]) {
+      state->entry->best_leaves[sub_size] = value;
+    }
 
-      // Track the overall best exchange across all leave sizes.
-      // Tiebreaker matches compare_moves for exchanges: highest equity
-      // (= leave value since score is 0), then fewer tiles exchanged,
-      // then lexicographically earlier exchange strip.
-      const int tiles_exchanged = RACK_SIZE - leave_size_for_best;
-      if (tiles_exchanged > 0) {
-        bool update_best_exchange = false;
-        if (value > state->best_exchange_equity) {
-          update_best_exchange = true;
-        } else if (value == state->best_exchange_equity) {
-          if (tiles_exchanged < state->best_exchange_tiles_exchanged) {
+    const int tiles_exchanged = RACK_SIZE - sub_size;
+    if (value >= state->best_exchange_equity) {
+      bool update_best_exchange = false;
+      if (value > state->best_exchange_equity) {
+        update_best_exchange = true;
+      } else if (tiles_exchanged < state->best_exchange_tiles_exchanged) {
+        update_best_exchange = true;
+      } else if (tiles_exchanged == state->best_exchange_tiles_exchanged) {
+        MachineLetter current_strip[RACK_SIZE] = {0};
+        int strip_idx = 0;
+        for (int idx = 0; idx < state->num_present; idx++) {
+          const int count = (int)state->comp_counts[idx];
+          const MachineLetter strip_ml = state->present_mls[idx];
+          for (int copy_idx = 0; copy_idx < count; copy_idx++) {
+            current_strip[strip_idx++] = strip_ml;
+          }
+        }
+        for (int cmp_idx = 0; cmp_idx < tiles_exchanged; cmp_idx++) {
+          if (current_strip[cmp_idx] < state->best_exchange_strip[cmp_idx]) {
             update_best_exchange = true;
-          } else if (tiles_exchanged == state->best_exchange_tiles_exchanged) {
-            // Build the exchange strip and compare lexicographically.
-            MachineLetter current_strip[RACK_SIZE] = {0};
-            int strip_idx = 0;
-            for (int strip_ml = 0; strip_ml < state->ld_size; strip_ml++) {
-              const int count = rack_get_letter(state->player_rack, strip_ml);
-              for (int copy_idx = 0; copy_idx < count; copy_idx++) {
-                current_strip[strip_idx++] = (MachineLetter)strip_ml;
-              }
-            }
-            for (int cmp_idx = 0; cmp_idx < tiles_exchanged; cmp_idx++) {
-              if (current_strip[cmp_idx] <
-                  state->best_exchange_strip[cmp_idx]) {
-                update_best_exchange = true;
-                break;
-              }
-              if (current_strip[cmp_idx] >
-                  state->best_exchange_strip[cmp_idx]) {
-                break;
-              }
-            }
+            break;
           }
-        }
-        if (update_best_exchange) {
-          state->best_exchange_equity = value;
-          state->best_exchange_tiles_exchanged = tiles_exchanged;
-          int strip_idx = 0;
-          for (int strip_ml = 0; strip_ml < state->ld_size; strip_ml++) {
-            const int count = rack_get_letter(state->player_rack, strip_ml);
-            for (int copy_idx = 0; copy_idx < count; copy_idx++) {
-              state->best_exchange_strip[strip_idx++] = (MachineLetter)strip_ml;
-            }
+          if (current_strip[cmp_idx] > state->best_exchange_strip[cmp_idx]) {
+            break;
           }
         }
       }
-
-      if (state->wmp != NULL) {
-        // Build the BitRack for the played subrack (state->player_rack
-        // holds the "would be played" side at this leaf; state->leave
-        // holds the complement "would be the leave after playing it").
-        const BitRack played_bit_rack =
-            bit_rack_create_from_rack(state->ld, state->player_rack);
-        const int leave_size =
-            rit_maker_popcount((unsigned int)state->leave_map->current_index);
-
-        // Nonplaythrough existence cache: does this specific size-
-        // played_size subrack form a valid played_size-letter word on its
-        // own? If so, mark the corresponding bit in
-        // nonplaythrough_has_word_of_length_bitmask and track the best
-        // leave value over all subracks that satisfy this property.
-        // Replaces the per-movegen wmp_move_gen_check_nonplaythrough_
-        // existence warmup that otherwise runs C(RACK_SIZE, k) WMP
-        // lookups per size k on every movegen call.
-        if (played_size >= MINIMUM_WORD_LENGTH && played_size <= BOARD_DIM) {
-          const WMPEntry *np_wmp_entry =
-              wmp_get_word_entry(state->wmp, &played_bit_rack, played_size);
-          if (np_wmp_entry != NULL) {
-            state->entry->nonplaythrough_has_word_of_length_bitmask |=
-                (uint8_t)(1U << played_size);
-            if (value >
-                state->entry->nonplaythrough_best_leave_values[leave_size]) {
-              state->entry->nonplaythrough_best_leave_values[leave_size] =
-                  value;
-            }
-          }
-        }
-
-        if (played_size >= (int)state->playthrough_min_played_size) {
-          const int word_length = played_size + 1;
-          if (word_length >= MINIMUM_WORD_LENGTH && word_length <= BOARD_DIM) {
-            // For each concrete letter L in the alphabet, ask the WMP
-            // whether (rack + L) forms a valid word of the target length.
-            // wmp_get_word_entry dispatches on the blank count in the
-            // query bitrack, so this handles 0-, 1-, and 2-blank racks
-            // uniformly.
-            uint32_t bitmask = 0;
-            const int cap = state->ld_size < BIT_RACK_MAX_ALPHABET_SIZE
-                                ? state->ld_size
-                                : BIT_RACK_MAX_ALPHABET_SIZE;
-            for (int ml_candidate = 1; ml_candidate < cap; ml_candidate++) {
-              BitRack query = played_bit_rack;
-              bit_rack_add_letter(&query, (MachineLetter)ml_candidate);
-              const WMPEntry *wmp_entry =
-                  wmp_get_word_entry(state->wmp, &query, word_length);
-              if (wmp_entry != NULL) {
-                bitmask |= (1U << ml_candidate);
-              }
-            }
-            // OR into the union slot for this leave_size. Multiple
-            // canonical subracks with the same
-            // popcount(leave_map->current_index) are unioned into the
-            // same slot.
-            state->entry->playthrough_union[leave_size] |= bitmask;
+      if (update_best_exchange) {
+        state->best_exchange_equity = value;
+        state->best_exchange_tiles_exchanged = tiles_exchanged;
+        int strip_idx = 0;
+        for (int idx = 0; idx < state->num_present; idx++) {
+          const int count = (int)state->comp_counts[idx];
+          const MachineLetter strip_ml = state->present_mls[idx];
+          for (int copy_idx = 0; copy_idx < count; copy_idx++) {
+            state->best_exchange_strip[strip_idx++] = strip_ml;
           }
         }
       }
     }
+
+    // (b) Treat S as the played subrack (played_size = sub_size,
+    // leave = R - S, leave_size = tiles_exchanged).
+    const uint32_t info = slot->info;
+    if ((info & RIT_SUBRACK_WMP_NP_EXISTS_BIT) != 0U) {
+      state->entry->nonplaythrough_has_word_of_length_bitmask |=
+          (uint8_t)(1U << sub_size);
+      state->np_hits[state->num_np_hits].leave_idx = (uint8_t)idx_comp_as_leave;
+      state->np_hits[state->num_np_hits].leave_size = (uint8_t)tiles_exchanged;
+      state->num_np_hits++;
+    }
+    state->entry->playthrough_union[tiles_exchanged] |=
+        (info & ~RIT_SUBRACK_WMP_NP_EXISTS_BIT);
     return;
   }
 
-  compute_entry_recursive(state, node_index, word_index, ml + 1);
-
-  const uint16_t num_this = rack_get_letter(state->player_rack, ml);
-  for (uint16_t tile_idx = 0; tile_idx < num_this; tile_idx++) {
-    rack_add_letter(state->leave, ml);
-    leave_map_take_letter_and_update_complement_index(state->leave_map,
-                                                      state->player_rack, ml);
-    uint32_t sibling_word_index;
-    node_index = increment_node_to_ml(state->klv, node_index, word_index,
-                                      &sibling_word_index, ml);
-    word_index = sibling_word_index;
-    uint32_t child_word_index;
-    node_index =
-        follow_arc(state->klv, node_index, word_index, &child_word_index);
-    word_index = child_word_index;
-    compute_entry_recursive(state, node_index, word_index, ml + 1);
-  }
-
-  rack_take_letters(state->leave, ml, num_this);
-  for (int tile_idx = 0; tile_idx < num_this; tile_idx++) {
-    leave_map_add_letter_and_update_complement_index(state->leave_map,
-                                                     state->player_rack, ml);
+  const MachineLetter ml = state->present_mls[present_idx];
+  const int count = (int)state->present_counts[present_idx];
+  const int base = (int)state->present_base[present_idx];
+  BitRack next_sub = sub_bit_rack;
+  for (int take = 0; take <= count; take++) {
+    const int comp = count - take;
+    state->comp_counts[present_idx] = (uint8_t)comp;
+    const int next_idx_leave =
+        idx_as_leave | (int)(((1U << take) - 1U) << base);
+    const int next_idx_comp =
+        idx_comp_as_leave | (int)(((1U << comp) - 1U) << base);
+    compute_entry_subracks_recursive(state, present_idx + 1, next_sub,
+                                     sub_size + take, next_idx_leave,
+                                     next_idx_comp);
+    if (take < count) {
+      bit_rack_add_letter(&next_sub, ml);
+    }
   }
 }
 
-static void compute_entry_for_rack(const KLV *klv, const WMP *wmp,
-                                   const LetterDistribution *ld,
-                                   uint8_t playthrough_min_played_size,
-                                   const BitRack *bit_rack,
-                                   RackInfoTableEntry *entry) {
+static void compute_entry_for_rack(
+    const WMP *wmp, const LetterDistribution *ld,
+    uint8_t playthrough_min_played_size,
+    const SubrackWmpTable *const *subrack_wmp_tables,
+    const TempSubrackTable *const *multi_pt_temp_tables,
+    const BitRack *bit_rack, RackInfoTableEntry *entry) {
   const int ld_size = ld_get_size(ld);
-
-  // Reconstruct Rack from BitRack.
-  Rack player_rack;
-  rack_set_dist_size(&player_rack, ld_size);
-  rack_reset(&player_rack);
-  for (int ml = 0; ml < ld_size; ml++) {
-    const int count = bit_rack_get_letter(bit_rack, ml);
-    player_rack.array[ml] = (uint16_t)count;
-    player_rack.number_of_letters += (uint16_t)count;
-  }
-
-  LeaveMap leave_map;
-  leave_map.rack_array_size = ld_size;
-  leave_map_init(&player_rack, &leave_map);
-  // The non-RIT path seeds leaves[full_mask] (keep full rack, play 0
-  // tiles) with EQUITY_INITIAL_VALUE = INT32_MIN + 1 as a sentinel; that
-  // value doesn't fit in the 24-bit packed representation, so the RIT
-  // leaves that slot at 0 instead. No consumer reads leaves[full_mask]
-  // on the RIT-enabled path (shadow_record and exchange enumeration both
-  // require tiles_played >= 1), and ap_rit CI verifies RIT vs no-RIT
-  // games are byte-identical across 5000 game pairs.
-  leave_map_set_current_index(&leave_map, 0);
-
-  Rack leave;
-  rack_set_dist_size(&leave, ld_size);
-  rack_reset(&leave);
+  const int cap = ld_size < BIT_RACK_MAX_ALPHABET_SIZE
+                      ? ld_size
+                      : BIT_RACK_MAX_ALPHABET_SIZE;
 
   memset(entry->leaves_packed, 0, RACK_INFO_TABLE_LEAVES_PACKED_BYTES);
   memset(entry->playthrough_union, 0,
@@ -379,21 +979,88 @@ static void compute_entry_for_rack(const KLV *klv, const WMP *wmp,
   }
 
   EntryComputeState state = {
-      .klv = klv,
-      .wmp = wmp,
-      .ld = ld,
-      .ld_size = ld_size,
-      .playthrough_min_played_size = playthrough_min_played_size,
-      .player_rack = &player_rack,
-      .leave = &leave,
-      .leave_map = &leave_map,
+      .subrack_wmp_tables = subrack_wmp_tables,
       .entry = entry,
-      .best_exchange_equity = EQUITY_INITIAL_VALUE,
-      .best_exchange_tiles_exchanged = 0,
+      .best_exchange_equity = 0,
+      .best_exchange_tiles_exchanged = RACK_SIZE,
   };
 
-  const uint32_t root = kwg_get_dawg_root_node_index(klv_get_kwg(klv));
-  compute_entry_recursive(&state, root, 0, 0);
+  // Extract present letters and canonical LeaveMap bit bases directly from the
+  // BitRack halves (at most RACK_SIZE distinct letters).
+  uint8_t base_offset = 0;
+  int full_strip_idx = 0;
+  uint64_t low = bit_rack_get_low_64(bit_rack);
+  const int low_limit = ld_size < 16 ? ld_size : 16;
+  for (int ml = 0; low != 0ULL && ml < low_limit; ml++) {
+    const uint8_t count = (uint8_t)(low & 0xFU);
+    low >>= BIT_RACK_BITS_PER_LETTER;
+    if (count != 0U) {
+      const int idx = state.num_present++;
+      state.present_mls[idx] = (MachineLetter)ml;
+      state.present_counts[idx] = count;
+      state.present_base[idx] = base_offset;
+      base_offset = (uint8_t)(base_offset + count);
+      for (uint8_t copy_idx = 0; copy_idx < count; copy_idx++) {
+        state.best_exchange_strip[full_strip_idx++] = (MachineLetter)ml;
+      }
+    }
+  }
+  uint64_t high = bit_rack_get_high_64(bit_rack);
+  for (int ml = 16; high != 0ULL && ml < ld_size; ml++) {
+    const uint8_t count = (uint8_t)(high & 0xFU);
+    high >>= BIT_RACK_BITS_PER_LETTER;
+    if (count != 0U) {
+      const int idx = state.num_present++;
+      state.present_mls[idx] = (MachineLetter)ml;
+      state.present_counts[idx] = count;
+      state.present_base[idx] = base_offset;
+      base_offset = (uint8_t)(base_offset + count);
+      for (uint8_t copy_idx = 0; copy_idx < count; copy_idx++) {
+        state.best_exchange_strip[full_strip_idx++] = (MachineLetter)ml;
+      }
+    }
+  }
+
+  // Handle played_size == RACK_SIZE (empty leave: leave_idx = 0, value = 0).
+  entry->best_leaves[0] = 0;
+  if (wmp != NULL) {
+    if (RACK_SIZE >= MINIMUM_WORD_LENGTH && RACK_SIZE <= BOARD_DIM) {
+      const WMPEntry *np_wmp_entry =
+          wmp_get_word_entry(wmp, bit_rack, RACK_SIZE);
+      if (np_wmp_entry != NULL) {
+        entry->nonplaythrough_has_word_of_length_bitmask |=
+            (uint8_t)(1U << RACK_SIZE);
+        entry->nonplaythrough_best_leave_values[0] = 0;
+        MachineLetter buf[WMP_RESULT_BUFFER_SIZE + WMP_WORD_BUFFER_SLACK_BYTES];
+        const int bytes = wmp_entry_write_words_to_buffer(
+            np_wmp_entry, wmp, bit_rack, RACK_SIZE, buf);
+        const int num_words = bytes / RACK_SIZE;
+        if (num_words > 0 && num_words <= RIT_MAX_INLINE_BINGO_WORDS) {
+          entry->num_bingo_words = (uint8_t)num_words;
+          memcpy(entry->bingo_words, buf, (size_t)num_words * RACK_SIZE);
+        }
+      }
+    }
+    if (RACK_SIZE >= (int)playthrough_min_played_size) {
+      const int word_length = RACK_SIZE + 1;
+      if (word_length >= MINIMUM_WORD_LENGTH && word_length <= BOARD_DIM) {
+        entry->playthrough_union[0] =
+            compute_subrack_pt_mask(wmp, bit_rack, word_length, cap);
+      }
+    }
+  }
+
+  // Enumerate all canonical proper non-empty subracks S (sizes 1..RACK_SIZE-1).
+  compute_entry_subracks_recursive(&state, 0, bit_rack_create_empty(), 0, 0, 0);
+
+  // Resolve deferred nonplaythrough best-leave updates using leaves_temp.
+  for (int hit_idx = 0; hit_idx < state.num_np_hits; hit_idx++) {
+    const Equity leave_val = state.leaves_temp[state.np_hits[hit_idx].leave_idx];
+    const int leave_size = (int)state.np_hits[hit_idx].leave_size;
+    if (leave_val > entry->nonplaythrough_best_leave_values[leave_size]) {
+      entry->nonplaythrough_best_leave_values[leave_size] = leave_val;
+    }
+  }
 
   // Pack 32-bit leave values to 24-bit in the entry.
   if (state.leave_out_of_range) {
@@ -405,17 +1072,31 @@ static void compute_entry_for_rack(const KLV *klv, const WMP *wmp,
                                      state.leaves_temp[leave_idx]);
   }
 
-  // Populate inline bingo words (nonplaythrough full-rack anagrams).
-  if (wmp != NULL && (entry->nonplaythrough_has_word_of_length_bitmask &
-                      (1U << RACK_SIZE)) != 0) {
-    BitRack full_bit_rack = bit_rack_create_from_rack(ld, &player_rack);
-    MachineLetter buf[WMP_RESULT_BUFFER_SIZE + WMP_WORD_BUFFER_SLACK_BYTES];
-    const int bytes =
-        wmp_write_words_to_buffer(wmp, &full_bit_rack, RACK_SIZE, buf);
-    const int num_words = bytes / RACK_SIZE;
-    if (num_words > 0 && num_words <= RIT_MAX_INLINE_BINGO_WORDS) {
-      entry->num_bingo_words = (uint8_t)num_words;
-      memcpy(entry->bingo_words, buf, (size_t)num_words * RACK_SIZE);
+  // Pull precomputed multi-playthrough bitvecs (tp=6, tp=7) for blankless
+  // racks from the read-only Phase 1 temp tables while `entry` is hot in L1.
+  if (wmp != NULL &&
+      bit_rack_get_letter(bit_rack, BLANK_MACHINE_LETTER) == 0) {
+    const TempSubrackEntry *tp7_entry =
+        temp_subrack_table_lookup(multi_pt_temp_tables[1], bit_rack);
+    if (tp7_entry != NULL) {
+      for (int len_idx = 0; len_idx < RIT_MULTI_PT_TP7_NUM_WORD_LENGTHS;
+           len_idx++) {
+        entry->multi_pt_tp7_bitvec[len_idx] = atomic_load_explicit(
+            &tp7_entry->result[len_idx], memory_order_relaxed);
+      }
+    }
+    for (int present_idx = 0; present_idx < state.num_present; present_idx++) {
+      BitRack sub6 = *bit_rack;
+      bit_rack_take_letter(&sub6, state.present_mls[present_idx]);
+      const TempSubrackEntry *tp6_entry =
+          temp_subrack_table_lookup(multi_pt_temp_tables[0], &sub6);
+      if (tp6_entry != NULL) {
+        for (int len_idx = 0; len_idx < RIT_MULTI_PT_TP6_NUM_WORD_LENGTHS;
+             len_idx++) {
+          entry->multi_pt_tp6_bitvec[len_idx] |= atomic_load_explicit(
+              &tp6_entry->result[len_idx], memory_order_relaxed);
+        }
+      }
     }
   }
 
@@ -429,405 +1110,31 @@ static void compute_entry_for_rack(const KLV *klv, const WMP *wmp,
 }
 
 // ============================================================================
-// Multi-playthrough bitvec flipped walk (tp=6, tp=7)
-//
-// For each tp value N in {6, 7} we want, per 7-tile rack R, a length-
-// indexed bitvec where bit L in slot k is set iff there exists a word M
-// of length (N + 1 + k) such that some N-tile subrack S of R satisfies
-// S ⊆ M and L ∈ (M - S).
-//
-// Phase 1 (build per-N temp tables, deduped by canonical N-tile S):
-//   Enumerate every canonical N-tile multiset S allowed by the LD into a
-//   temporary hash table TempSubrackTable[N], one entry per S with a
-//   `result[NUM_LENGTHS]` slot. Then walk the WMP's blankless
-//   word_map_entries: for each word M of length W and each canonical
-//   N-tile submultiset S of M's multiset, OR (M - S)'s letter mask into
-//   TempSubrackTable[N][S].result[W - (N + 1)].
-//
-//   This deduplicates the per-(word, S) work: many words share the same
-//   canonical N-tile submultiset, so we only process each unique S once
-//   for all (W, letter) bits at the end. (Suggested by jvc56 in PR
-//   review thread.)
-//
-// Phase 2 (distribute to main RIT entries via supersets of each unique S):
-//   For each entry (S, result) in TempSubrackTable[N], enumerate every
-//   7-tile rack R such that S ⊆ R (R = S + (RACK_SIZE - N) more tiles
-//   drawn from the alphabet, respecting the LD's letter caps). For each
-//   such R, look up the main RIT entry and OR result[k] into
-//   entry->multi_pt_tpN_bitvec[k] for every k.
-//
-//   The superset enumeration is per-unique-S, so the cost is bounded by
-//   (# canonical N-tile multisets) × (# (RACK_SIZE - N)-tile alphabet
-//   additions) × (1 RIT lookup + NUM_LENGTHS ORs). Compared to running
-//   it per (word, S) pair (which is what a naive single-pass flipped
-//   walk would do), this is roughly the same as `# unique S / # (word,
-//   S) pairs` cheaper -- a factor of 100-1000x in practice.
-//
-// Note that for N == RACK_SIZE the superset enumeration is degenerate
-// (zero tiles to add, S is already a 7-tile rack), so the same machinery
-// handles tp=7 with no special-casing.
-// ============================================================================
-
-typedef struct TempSubrackEntry {
-  BitRack subrack;
-  // Per-length bitvec slots, sized for the largest tp range (tp=6). For
-  // tp=7 the unused tail slots stay at 0.
-  uint32_t result[RIT_MULTI_PT_TP6_NUM_WORD_LENGTHS];
-} TempSubrackEntry;
-
-typedef struct TempSubrackTable {
-  TempSubrackEntry *entries;
-  uint32_t num_entries;
-  uint32_t num_buckets;
-  uint32_t *bucket_starts;
-} TempSubrackTable;
-
-static uint32_t temp_subrack_table_next_pow2(uint32_t n) {
-  if (n == 0) {
-    return 1;
-  }
-  n--;
-  n |= n >> 1;
-  n |= n >> 2;
-  n |= n >> 4;
-  n |= n >> 8;
-  n |= n >> 16;
-  return n + 1;
-}
-
-// Build a hash table of every canonical N-tile multiset allowed by the
-// LD. Each entry has a zero-initialised `result[NUM_LENGTHS]` slot ready
-// for the per-word OR pass.
-static TempSubrackTable *temp_subrack_table_create(const LetterDistribution *ld,
-                                                   int subrack_size) {
-  TempSubrackTable *table =
-      (TempSubrackTable *)calloc_or_die(1, sizeof(TempSubrackTable));
-  uint32_t total = 0;
-  count_racks_recursive(ld, ld_get_size(ld), 0, subrack_size, &total);
-  table->num_entries = total;
-  table->entries = (TempSubrackEntry *)calloc_or_die((size_t)total,
-                                                     sizeof(TempSubrackEntry));
-
-  BitRack *all_subracks = malloc_or_die((size_t)total * sizeof(BitRack));
-  BitRack current = bit_rack_create_empty();
-  uint32_t fill_index = 0;
-  enumerate_racks_recursive(ld, ld_get_size(ld), 0, subrack_size, &current,
-                            all_subracks, &fill_index);
-
-  uint32_t num_buckets = temp_subrack_table_next_pow2(total);
-  if (num_buckets < 16) {
-    num_buckets = 16;
-  }
-  table->num_buckets = num_buckets;
-  table->bucket_starts =
-      (uint32_t *)calloc_or_die((size_t)num_buckets + 1, sizeof(uint32_t));
-
-  uint32_t *bucket_counts =
-      (uint32_t *)calloc_or_die((size_t)num_buckets, sizeof(uint32_t));
-  for (uint32_t i = 0; i < total; i++) {
-    const uint32_t bucket =
-        bit_rack_get_bucket_index(&all_subracks[i], num_buckets);
-    bucket_counts[bucket]++;
-  }
-  uint32_t offset = 0;
-  for (uint32_t b = 0; b < num_buckets; b++) {
-    table->bucket_starts[b] = offset;
-    offset += bucket_counts[b];
-  }
-  table->bucket_starts[num_buckets] = offset;
-
-  uint32_t *bucket_fill =
-      (uint32_t *)calloc_or_die((size_t)num_buckets, sizeof(uint32_t));
-  for (uint32_t i = 0; i < total; i++) {
-    const uint32_t bucket =
-        bit_rack_get_bucket_index(&all_subracks[i], num_buckets);
-    const uint32_t entry_idx =
-        table->bucket_starts[bucket] + bucket_fill[bucket]++;
-    table->entries[entry_idx].subrack = all_subracks[i];
-    // result[] already zeroed by calloc.
-  }
-  free(bucket_fill);
-  free(bucket_counts);
-  free(all_subracks);
-  return table;
-}
-
-static void temp_subrack_table_destroy(TempSubrackTable *table) {
-  if (table == NULL) {
-    return;
-  }
-  free(table->bucket_starts);
-  free(table->entries);
-  free(table);
-}
-
-// Look up the entry for `subrack` in `table`, or NULL if not present.
-static inline TempSubrackEntry *
-temp_subrack_table_lookup(const TempSubrackTable *table,
-                          const BitRack *subrack) {
-  const uint32_t bucket =
-      bit_rack_get_bucket_index(subrack, table->num_buckets);
-  const uint32_t start = table->bucket_starts[bucket];
-  const uint32_t end = table->bucket_starts[bucket + 1];
-  for (uint32_t i = start; i < end; i++) {
-    if (bit_rack_equals(&table->entries[i].subrack, subrack)) {
-      return &table->entries[i];
-    }
-  }
-  return NULL;
-}
-
-// Configuration for one tp level. Encapsulates everything that varies
-// between tp=6 and tp=7 so the OR + distribute machinery below can be
-// written once.
-typedef struct {
-  int subrack_size; // 5, 6, or 7
-  int min_word_length;
-  int num_word_lengths;
-  int max_word_length;
-} MultiPtTpConfig;
-
-static const MultiPtTpConfig MULTI_PT_TP_CONFIGS[2] = {
-    {RACK_SIZE - 1, RIT_MULTI_PT_TP6_MIN_WORD_LENGTH,
-     RIT_MULTI_PT_TP6_NUM_WORD_LENGTHS, RIT_MULTI_PT_TP6_MAX_WORD_LENGTH},
-    {RACK_SIZE, RIT_MULTI_PT_TP7_MIN_WORD_LENGTH,
-     RIT_MULTI_PT_TP7_NUM_WORD_LENGTHS, RIT_MULTI_PT_TP7_MAX_WORD_LENGTH},
-};
-enum { NUM_MULTI_PT_TP_CONFIGS = 2 };
-
-typedef struct {
-  const uint8_t *word_letter_counts; // BIT_RACK_MAX_ALPHABET_SIZE
-  uint8_t submultiset_counts[BIT_RACK_MAX_ALPHABET_SIZE];
-  int len_idx;
-  TempSubrackTable *temp_table;
-} SubmultisetWalkState;
-
-// Phase 1 leaf action: build the k-tile BitRack S from submultiset_counts,
-// look up the temp table entry for S, and OR (M - S)'s letter mask into
-// the entry's slot for this word length. Repeated lookups for the same S
-// across different (M, len_idx) pairs OR into the same uint32 slot.
-static void submultiset_walk_leaf(const SubmultisetWalkState *state) {
-  BitRack subrack = bit_rack_create_empty();
-  for (int ml = 0; ml < BIT_RACK_MAX_ALPHABET_SIZE; ml++) {
-    for (int count_idx = 0; count_idx < state->submultiset_counts[ml];
-         count_idx++) {
-      bit_rack_add_letter(&subrack, (MachineLetter)ml);
-    }
-  }
-  TempSubrackEntry *entry =
-      temp_subrack_table_lookup(state->temp_table, &subrack);
-  if (entry == NULL) {
-    return;
-  }
-  uint32_t letter_mask = 0;
-  for (int ml = 1; ml < BIT_RACK_MAX_ALPHABET_SIZE; ml++) {
-    if (state->word_letter_counts[ml] > state->submultiset_counts[ml]) {
-      letter_mask |= (1U << ml);
-    }
-  }
-  entry->result[state->len_idx] |= letter_mask;
-}
-
-static void submultiset_walk_recursive(SubmultisetWalkState *state,
-                                       int letter_idx, int tiles_remaining) {
-  if (tiles_remaining == 0) {
-    submultiset_walk_leaf(state);
-    return;
-  }
-  if (letter_idx >= BIT_RACK_MAX_ALPHABET_SIZE) {
-    return;
-  }
-  const int max_here = state->word_letter_counts[letter_idx] < tiles_remaining
-                           ? state->word_letter_counts[letter_idx]
-                           : tiles_remaining;
-  for (int take = 0; take <= max_here; take++) {
-    state->submultiset_counts[letter_idx] = (uint8_t)take;
-    submultiset_walk_recursive(state, letter_idx + 1, tiles_remaining - take);
-  }
-  state->submultiset_counts[letter_idx] = 0;
-}
-
-// Phase 1: walk every word in the WMP and accumulate per-canonical-S
-// results into the temporary tables for tp=6 and tp=7.
-static void phase1_accumulate_temp_tables(
-    const WMP *wmp, TempSubrackTable *temp_tables[NUM_MULTI_PT_TP_CONFIGS]) {
-  const int min_word_length = RIT_MULTI_PT_TP6_MIN_WORD_LENGTH;
-  const int max_word_length = RIT_MULTI_PT_TP7_MAX_WORD_LENGTH;
-  for (int word_length = min_word_length; word_length <= max_word_length;
-       word_length++) {
-    if (word_length > wmp->board_dim) {
-      break;
-    }
-    const WMPForLength *wfl = &wmp->wfls[word_length];
-    const uint32_t num_entries = wfl->num_word_entries;
-    for (uint32_t wmp_idx = 0; wmp_idx < num_entries; wmp_idx++) {
-      const WMPEntry *wmp_entry = &wfl->word_map_entries[wmp_idx];
-      const BitRack word_bit_rack = wmp_entry_read_bit_rack(wmp_entry);
-      if (bit_rack_get_letter(&word_bit_rack, BLANK_MACHINE_LETTER) != 0) {
-        continue;
-      }
-      uint8_t word_letter_counts[BIT_RACK_MAX_ALPHABET_SIZE];
-      for (int ml = 0; ml < BIT_RACK_MAX_ALPHABET_SIZE; ml++) {
-        word_letter_counts[ml] =
-            (uint8_t)bit_rack_get_letter(&word_bit_rack, ml);
-      }
-
-      for (int cfg_idx = 0; cfg_idx < NUM_MULTI_PT_TP_CONFIGS; cfg_idx++) {
-        const MultiPtTpConfig *cfg = &MULTI_PT_TP_CONFIGS[cfg_idx];
-        if (word_length < cfg->min_word_length ||
-            word_length > cfg->max_word_length) {
-          continue;
-        }
-        SubmultisetWalkState state;
-        state.word_letter_counts = word_letter_counts;
-        memset(state.submultiset_counts, 0, sizeof(state.submultiset_counts));
-        state.len_idx = word_length - cfg->min_word_length;
-        state.temp_table = temp_tables[cfg_idx];
-        submultiset_walk_recursive(&state, 0, cfg->subrack_size);
-      }
-    }
-  }
-}
-
-typedef struct {
-  const LetterDistribution *ld;
-  int ld_size;
-  const uint32_t *result; // size = num_word_lengths for this tp
-  int num_word_lengths;
-  int target_cfg_idx;
-  const RackInfoTable *rit;
-  RackInfoTableEntry *entries;
-} SupersetWalkState;
-
-// Phase 2 leaf action: we have a 7-tile rack `current_rack` (S +
-// extra letters). Look it up in the main RIT and OR `result[k]` into
-// the corresponding per-tp bitvec slot for every k.
-static void superset_walk_leaf(const SupersetWalkState *state,
-                               const BitRack *current_rack) {
-  const RackInfoTableEntry *const_entry =
-      rack_info_table_lookup(state->rit, current_rack);
-  if (const_entry == NULL) {
-    return;
-  }
-  const size_t entry_idx = (size_t)(const_entry - state->rit->entries);
-  RackInfoTableEntry *entry = &state->entries[entry_idx];
-  switch (state->target_cfg_idx) {
-  case 0: // tp=6
-    for (int k = 0; k < state->num_word_lengths; k++) {
-      entry->multi_pt_tp6_bitvec[k] |= state->result[k];
-    }
-    break;
-  case 1: // tp=7
-    for (int k = 0; k < state->num_word_lengths; k++) {
-      entry->multi_pt_tp7_bitvec[k] |= state->result[k];
-    }
-    break;
-  default:
-    break;
-  }
-}
-
-// Recursively add `letters_to_add` letters from the alphabet to
-// `current_rack` (which starts at the canonical k-tile S) to form 7-tile
-// supersets, calling the leaf action at each completed 7-tile rack.
-// Iterates letters in canonical (non-decreasing) order starting from
-// `next_ml` to avoid double-counting unordered multisets. Respects the
-// LD's per-letter cap.
-static void superset_walk_recursive(const SupersetWalkState *state,
-                                    BitRack *current_rack, int letters_to_add,
-                                    int next_ml) {
-  if (letters_to_add == 0) {
-    superset_walk_leaf(state, current_rack);
-    return;
-  }
-  // Skip the blank slot: the bitvec is only populated for blankless
-  // racks.
-  const int start = next_ml < 1 ? 1 : next_ml;
-  for (int ml = start; ml < state->ld_size; ml++) {
-    if ((int)bit_rack_get_letter(current_rack, ml) >=
-        ld_get_dist(state->ld, ml)) {
-      continue;
-    }
-    bit_rack_add_letter(current_rack, (MachineLetter)ml);
-    superset_walk_recursive(state, current_rack, letters_to_add - 1, ml);
-    bit_rack_take_letter(current_rack, (MachineLetter)ml);
-  }
-}
-
-// Phase 2: walk one temp table and distribute its accumulated results
-// to the main RIT entries via the (RACK_SIZE - subrack_size)-letter
-// superset enumeration.
-static void phase2_distribute_temp_table(const TempSubrackTable *temp_table,
-                                         int cfg_idx,
-                                         const LetterDistribution *ld,
-                                         const RackInfoTable *rit,
-                                         RackInfoTableEntry *entries) {
-  const MultiPtTpConfig *cfg = &MULTI_PT_TP_CONFIGS[cfg_idx];
-  const int letters_to_add = RACK_SIZE - cfg->subrack_size;
-  for (uint32_t i = 0; i < temp_table->num_entries; i++) {
-    const TempSubrackEntry *temp_entry = &temp_table->entries[i];
-    // Skip entries with no bits set in any slot -- nothing to distribute.
-    uint32_t any = 0;
-    for (int k = 0; k < cfg->num_word_lengths; k++) {
-      any |= temp_entry->result[k];
-    }
-    if (any == 0) {
-      continue;
-    }
-    SupersetWalkState state;
-    state.ld = ld;
-    state.ld_size = ld_get_size(ld);
-    state.result = temp_entry->result;
-    state.num_word_lengths = cfg->num_word_lengths;
-    state.target_cfg_idx = cfg_idx;
-    state.rit = rit;
-    state.entries = entries;
-    BitRack current = temp_entry->subrack;
-    superset_walk_recursive(&state, &current, letters_to_add, 0);
-  }
-}
-
-static void populate_multi_pt_bitvecs(const WMP *wmp,
-                                      const LetterDistribution *ld,
-                                      const RackInfoTable *rit,
-                                      RackInfoTableEntry *entries) {
-  TempSubrackTable *temp_tables[NUM_MULTI_PT_TP_CONFIGS];
-  for (int cfg_idx = 0; cfg_idx < NUM_MULTI_PT_TP_CONFIGS; cfg_idx++) {
-    const MultiPtTpConfig *cfg = &MULTI_PT_TP_CONFIGS[cfg_idx];
-    temp_tables[cfg_idx] = temp_subrack_table_create(ld, cfg->subrack_size);
-  }
-  phase1_accumulate_temp_tables(wmp, temp_tables);
-  for (int cfg_idx = 0; cfg_idx < NUM_MULTI_PT_TP_CONFIGS; cfg_idx++) {
-    phase2_distribute_temp_table(temp_tables[cfg_idx], cfg_idx, ld, rit,
-                                 entries);
-    temp_subrack_table_destroy(temp_tables[cfg_idx]);
-  }
-}
-
-// ============================================================================
 // Thread work for parallel entry computation
 // ============================================================================
 
 typedef struct {
-  const KLV *klv;
   const WMP *wmp;
   const LetterDistribution *ld;
+  const SubrackWmpTable *const *subrack_wmp_tables;
+  const TempSubrackTable *const *multi_pt_temp_tables;
   uint8_t playthrough_min_played_size;
-  const BitRack *all_racks;
   RackInfoTableEntry *entries;
-  const uint32_t *entry_indices;
   uint32_t start;
   uint32_t end;
 } EntryComputeArg;
 
 static void *compute_entries_thread(void *arg) {
-  const EntryComputeArg *a = (const EntryComputeArg *)arg;
-  for (uint32_t rack_idx = a->start; rack_idx < a->end; rack_idx++) {
-    const uint32_t entry_idx = a->entry_indices[rack_idx];
-    RackInfoTableEntry *entry = &a->entries[entry_idx];
-    compute_entry_for_rack(a->klv, a->wmp, a->ld,
-                           a->playthrough_min_played_size,
-                           &a->all_racks[rack_idx], entry);
+  const EntryComputeArg *compute_arg = (const EntryComputeArg *)arg;
+  for (uint32_t entry_idx = compute_arg->start; entry_idx < compute_arg->end;
+       entry_idx++) {
+    RackInfoTableEntry *entry = &compute_arg->entries[entry_idx];
+    const BitRack bit_rack = rack_info_table_entry_read_bit_rack(entry);
+    compute_entry_for_rack(
+        compute_arg->wmp, compute_arg->ld,
+        compute_arg->playthrough_min_played_size,
+        compute_arg->subrack_wmp_tables, compute_arg->multi_pt_temp_tables,
+        &bit_rack, entry);
   }
   return NULL;
 }
@@ -901,31 +1208,49 @@ RackInfoTable *make_rack_info_table(const KLV *klv, const WMP *wmp,
   // 5. Allocate entries and assign racks to buckets
   RackInfoTableEntry *entries =
       malloc_or_die((size_t)total_racks * sizeof(RackInfoTableEntry));
-
-  uint32_t *entry_indices = malloc_or_die(total_racks * sizeof(uint32_t));
   memset(bucket_counts, 0, num_buckets * sizeof(uint32_t));
 
   for (uint32_t rack_idx = 0; rack_idx < total_racks; rack_idx++) {
     const uint32_t bucket =
         bit_rack_get_bucket_index(&all_racks[rack_idx], num_buckets);
     const uint32_t entry_idx = bucket_starts[bucket] + bucket_counts[bucket]++;
-    entry_indices[rack_idx] = entry_idx;
     rack_info_table_entry_write_bit_rack(&entries[entry_idx],
                                          &all_racks[rack_idx]);
   }
 
   free(bucket_counts);
+  free(all_racks);
 
-  // 6. Compute per-entry data (parallel)
+  // 5b. Precompute per-subrack (np_exists, pt_mask, leave_value) cache for
+  // sizes 1..RACK_SIZE-1 and multi-pt Phase 1 temp tables (tp=6, tp=7) in
+  // parallel before Step 6.
+  SubrackWmpTable *subrack_wmp_tables[RACK_SIZE] = {NULL};
+  const SubrackWmpTable *subrack_wmp_tables_const[RACK_SIZE] = {NULL};
+  build_subrack_wmp_tables(subrack_wmp_tables, klv, wmp, ld, effective_min,
+                           num_threads);
+  for (int subrack_size = 1; subrack_size < RACK_SIZE; subrack_size++) {
+    subrack_wmp_tables_const[subrack_size] = subrack_wmp_tables[subrack_size];
+  }
+
+  TempSubrackTable *multi_pt_temp_tables[NUM_MULTI_PT_TP_CONFIGS] = {NULL};
+  const TempSubrackTable *multi_pt_temp_tables_const[NUM_MULTI_PT_TP_CONFIGS] = {
+      NULL};
+  if (wmp != NULL) {
+    build_multi_pt_temp_tables(wmp, ld, num_threads, multi_pt_temp_tables);
+    for (int cfg_idx = 0; cfg_idx < NUM_MULTI_PT_TP_CONFIGS; cfg_idx++) {
+      multi_pt_temp_tables_const[cfg_idx] = multi_pt_temp_tables[cfg_idx];
+    }
+  }
+
+  // 6. Compute per-entry data sequentially per thread slice (parallel)
   if (num_threads == 1 || total_racks < (uint32_t)num_threads) {
     EntryComputeArg arg = {
-        .klv = klv,
         .wmp = wmp,
         .ld = ld,
+        .subrack_wmp_tables = subrack_wmp_tables_const,
+        .multi_pt_temp_tables = multi_pt_temp_tables_const,
         .playthrough_min_played_size = effective_min,
-        .all_racks = all_racks,
         .entries = entries,
-        .entry_indices = entry_indices,
         .start = 0,
         .end = total_racks,
     };
@@ -946,13 +1271,12 @@ RackInfoTable *make_rack_info_table(const KLV *klv, const WMP *wmp,
         remainder--;
       }
       args[thread_idx] = (EntryComputeArg){
-          .klv = klv,
           .wmp = wmp,
           .ld = ld,
+          .subrack_wmp_tables = subrack_wmp_tables_const,
+          .multi_pt_temp_tables = multi_pt_temp_tables_const,
           .playthrough_min_played_size = effective_min,
-          .all_racks = all_racks,
           .entries = entries,
-          .entry_indices = entry_indices,
           .start = start,
           .end = start + this_chunk,
       };
@@ -969,8 +1293,12 @@ RackInfoTable *make_rack_info_table(const KLV *klv, const WMP *wmp,
     free(args);
   }
 
-  free(entry_indices);
-  free(all_racks);
+  for (int subrack_size = 1; subrack_size < RACK_SIZE; subrack_size++) {
+    subrack_wmp_table_destroy(subrack_wmp_tables[subrack_size]);
+  }
+  for (int cfg_idx = 0; cfg_idx < NUM_MULTI_PT_TP_CONFIGS; cfg_idx++) {
+    temp_subrack_table_destroy(multi_pt_temp_tables[cfg_idx]);
+  }
 
   // 7. Build the RackInfoTable
   RackInfoTable *rit = (RackInfoTable *)calloc_or_die(1, sizeof(RackInfoTable));
@@ -983,15 +1311,6 @@ RackInfoTable *make_rack_info_table(const KLV *klv, const WMP *wmp,
   rit->bucket_starts = bucket_starts;
   rit->entries = entries;
   rit->name = NULL;
-
-  // 8. Populate the multi-playthrough bitvecs by flipping the walk:
-  // iterate WMP blankless words of length 6..15 and OR bits into the RIT
-  // entry for every canonical 5-, 6-, and 7-tile submultiset of each
-  // word. Requires rit to be a valid lookup target, which is why this
-  // runs after step 7.
-  if (wmp != NULL) {
-    populate_multi_pt_bitvecs(wmp, ld, rit, entries);
-  }
 
   return rit;
 }

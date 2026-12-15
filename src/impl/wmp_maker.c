@@ -17,6 +17,7 @@
 #include "../util/io_util.h"
 #include "kwg_maker.h"
 #include <assert.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -174,14 +175,15 @@ typedef struct BlankPair {
 
 typedef struct DoubleBlankPair {
   BitRack bit_rack;
+  uint32_t word_count;
   uint16_t packed_pair; // ml1 | (ml2 << 8)
 } DoubleBlankPair;
 
 // All pair types have the same size (24 bytes with alignment)
 // This allows buffer reuse across phases
 static_assert(sizeof(WordPair) == sizeof(BlankPair), "Pair sizes must match");
-static_assert(sizeof(WordPair) >= sizeof(DoubleBlankPair),
-              "WordPair must be >= DoubleBlankPair");
+static_assert(sizeof(WordPair) == sizeof(DoubleBlankPair),
+              "WordPair and DoubleBlankPair sizes must match");
 
 // ============================================================================
 // Radix sort implementations with prefetching
@@ -310,50 +312,50 @@ static void radix_sort_blank_pairs(BlankPair *pairs, BlankPair *temp,
   }
 }
 
-static void radix_pass_double_blank_pairs(DoubleBlankPair *src,
+static void radix_pass_double_blank_pairs(const DoubleBlankPair *src,
                                           DoubleBlankPair *dst, uint32_t count,
                                           int byte_idx) {
   uint32_t counts[256] = {0};
 
-  for (uint32_t i = 0; i < count; i++) {
-    if (i + PREFETCH_DISTANCE < count) {
-      PREFETCH(&src[i + PREFETCH_DISTANCE]);
+  for (uint32_t pair_idx = 0; pair_idx < count; pair_idx++) {
+    if (pair_idx + PREFETCH_DISTANCE < count) {
+      PREFETCH(&src[pair_idx + PREFETCH_DISTANCE]);
     }
     uint8_t byte;
-    if (byte_idx < 2) {
-      byte = (src[i].packed_pair >> (byte_idx * 8)) & 0xFF;
-    } else if (byte_idx < 10) {
-      byte = (bit_rack_get_low_64(&src[i].bit_rack) >> ((byte_idx - 2) * 8)) &
-             0xFF;
+    if (byte_idx < 8) {
+      byte =
+          (bit_rack_get_low_64(&src[pair_idx].bit_rack) >> (byte_idx * 8)) &
+          0xFF;
     } else {
-      byte = (bit_rack_get_high_64(&src[i].bit_rack) >> ((byte_idx - 10) * 8)) &
+      byte = (bit_rack_get_high_64(&src[pair_idx].bit_rack) >>
+              ((byte_idx - 8) * 8)) &
              0xFF;
     }
     counts[byte]++;
   }
 
   uint32_t total = 0;
-  for (int b = 0; b < 256; b++) {
-    uint32_t c = counts[b];
-    counts[b] = total;
-    total += c;
+  for (int bucket_idx = 0; bucket_idx < 256; bucket_idx++) {
+    const uint32_t bucket_count = counts[bucket_idx];
+    counts[bucket_idx] = total;
+    total += bucket_count;
   }
 
-  for (uint32_t i = 0; i < count; i++) {
-    if (i + PREFETCH_DISTANCE < count) {
-      PREFETCH(&src[i + PREFETCH_DISTANCE]);
+  for (uint32_t pair_idx = 0; pair_idx < count; pair_idx++) {
+    if (pair_idx + PREFETCH_DISTANCE < count) {
+      PREFETCH(&src[pair_idx + PREFETCH_DISTANCE]);
     }
     uint8_t byte;
-    if (byte_idx < 2) {
-      byte = (src[i].packed_pair >> (byte_idx * 8)) & 0xFF;
-    } else if (byte_idx < 10) {
-      byte = (bit_rack_get_low_64(&src[i].bit_rack) >> ((byte_idx - 2) * 8)) &
-             0xFF;
+    if (byte_idx < 8) {
+      byte =
+          (bit_rack_get_low_64(&src[pair_idx].bit_rack) >> (byte_idx * 8)) &
+          0xFF;
     } else {
-      byte = (bit_rack_get_high_64(&src[i].bit_rack) >> ((byte_idx - 10) * 8)) &
+      byte = (bit_rack_get_high_64(&src[pair_idx].bit_rack) >>
+              ((byte_idx - 8) * 8)) &
              0xFF;
     }
-    dst[counts[byte]++] = src[i];
+    dst[counts[byte]++] = src[pair_idx];
   }
 }
 
@@ -363,9 +365,10 @@ static void radix_sort_double_blank_pairs(DoubleBlankPair *pairs,
   if (count <= 1) {
     return;
   }
-  // 2 passes for packed_pair + num_bitrack_passes for BitRack
-  int total_passes = 2 + num_bitrack_passes;
-  for (int pass = 0; pass < total_passes; pass++) {
+  // Sort by BitRack only: within a BitRack run every emitted (ml1, ml2) pair
+  // comes from a distinct blankless word rack, and both the bitwise OR of
+  // first_blank_letters and the sum of word_count are commutative/associative.
+  for (int pass = 0; pass < num_bitrack_passes; pass++) {
     if (pass % 2 == 0) {
       radix_pass_double_blank_pairs(pairs, temp, count, pass);
     } else {
@@ -373,7 +376,7 @@ static void radix_sort_double_blank_pairs(DoubleBlankPair *pairs,
     }
   }
   // If odd number of passes, result is in temp - copy back
-  if (total_passes % 2 == 1) {
+  if (num_bitrack_passes % 2 == 1) {
     memcpy(pairs, temp, count * sizeof(DoubleBlankPair));
   }
 }
@@ -397,9 +400,10 @@ typedef struct {
   uint32_t *bucket_counts;
   uint32_t bucket_counts_size;
 
-  // Unique racks extracted from word phase (shared between blank and
-  // double-blank)
+  // Unique racks and their word counts extracted from word phase (shared
+  // between blank and double-blank)
   BitRack *unique_racks;
+  uint32_t *unique_word_counts;
   uint32_t num_unique_racks;
 
   // Number of radix passes needed (based on alphabet size)
@@ -499,16 +503,26 @@ static void *build_words_and_extract_racks(void *arg) {
     }
   }
 
-  // Extract unique racks for blank/double-blank phases (stored in scratch)
+  // Extract unique racks and word counts for blank/double-blank phases
+  // (stored in scratch)
   scratch->num_unique_racks = num_unique;
   scratch->unique_racks =
       malloc_or_die(sizeof(BitRack) * (num_unique > 0 ? num_unique : 1));
+  scratch->unique_word_counts =
+      malloc_or_die(sizeof(uint32_t) * (num_unique > 0 ? num_unique : 1));
   if (count > 0) {
     uint32_t rack_idx = 0;
-    scratch->unique_racks[rack_idx++] = pairs[0].bit_rack;
-    for (uint32_t i = 1; i < count; i++) {
-      if (!bit_rack_equals(&pairs[i].bit_rack, &pairs[i - 1].bit_rack)) {
-        scratch->unique_racks[rack_idx++] = pairs[i].bit_rack;
+    uint32_t run_start = 0;
+    for (uint32_t pair_idx = 1; pair_idx <= count; pair_idx++) {
+      const bool is_end =
+          (pair_idx == count) ||
+          !bit_rack_equals(&pairs[pair_idx].bit_rack,
+                           &pairs[pair_idx - 1].bit_rack);
+      if (is_end) {
+        scratch->unique_racks[rack_idx] = pairs[run_start].bit_rack;
+        scratch->unique_word_counts[rack_idx] = pair_idx - run_start;
+        rack_idx++;
+        run_start = pair_idx;
       }
     }
   }
@@ -774,17 +788,20 @@ typedef struct {
   LengthScratchBuffers *scratch;
   WMPForLength *wfl;
   int length;
+  uint32_t max_word_lookup_bytes;
   WMPBuildProgress *progress;
   ThreadSemaphore *sem;
 } DoubleBlankBuildArg;
 
 static void *build_double_blank_entries_direct(void *arg) {
   DoubleBlankBuildArg *a = (DoubleBlankBuildArg *)arg;
+  a->max_word_lookup_bytes = 0;
   if (wmp_build_cancelled_release(a->progress, a->sem)) {
     return NULL;
   }
   LengthScratchBuffers *scratch = a->scratch;
   const BitRack *unique_racks = scratch->unique_racks;
+  const uint32_t *unique_word_counts = scratch->unique_word_counts;
   uint32_t num_racks = scratch->num_unique_racks;
   WMPForLength *wfl = a->wfl;
   int length = a->length;
@@ -806,9 +823,10 @@ static void *build_double_blank_entries_direct(void *arg) {
   DoubleBlankPair *temp = (DoubleBlankPair *)scratch->scratch2;
   uint32_t num_pairs = 0;
 
-  // Generate all (bit_rack_with_two_blanks, packed_pair) pairs
-  for (uint32_t r = 0; r < num_racks; r++) {
-    BitRack rack = unique_racks[r];
+  // Generate all (bit_rack_with_two_blanks, packed_pair, word_count) tuples
+  for (uint32_t rack_idx = 0; rack_idx < num_racks; rack_idx++) {
+    BitRack rack = unique_racks[rack_idx];
+    const uint32_t rack_word_count = unique_word_counts[rack_idx];
     uint32_t present1 = bit_rack_get_letter_mask(&rack) & ~1U;
     while (present1) {
       MachineLetter ml1 = (MachineLetter)bit_ctz32(present1);
@@ -825,6 +843,7 @@ static void *build_double_blank_entries_direct(void *arg) {
         bit_rack_add_letter(&rack, BLANK_MACHINE_LETTER);
 
         pairs[num_pairs].bit_rack = rack;
+        pairs[num_pairs].word_count = rack_word_count;
         pairs[num_pairs].packed_pair = (uint16_t)ml1 | ((uint16_t)ml2 << 8);
         num_pairs++;
 
@@ -899,37 +918,42 @@ static void *build_double_blank_entries_direct(void *arg) {
   // Reset for insertion
   memset(bucket_counts, 0, wfl->num_double_blank_buckets * sizeof(uint32_t));
 
-  // Write entries directly
+  // Write entries directly and compute this length's max word lookup bytes
+  uint32_t local_max_bytes = 0;
   if (num_pairs > 0) {
     uint32_t run_start = 0;
-    for (uint32_t i = 1; i <= num_pairs; i++) {
-      bool is_end =
-          (i == num_pairs) ||
-          !bit_rack_equals(&pairs[i].bit_rack, &pairs[i - 1].bit_rack);
+    for (uint32_t pair_idx = 1; pair_idx <= num_pairs; pair_idx++) {
+      const bool is_end =
+          (pair_idx == num_pairs) ||
+          !bit_rack_equals(&pairs[pair_idx].bit_rack,
+                           &pairs[pair_idx - 1].bit_rack);
       if (is_end) {
-        BitRack rack = pairs[run_start].bit_rack;
+        const BitRack rack = pairs[run_start].bit_rack;
         uint32_t first_blank_letters = 0;
-        uint16_t last_pair = 0xFFFF;
-        for (uint32_t j = run_start; j < i; j++) {
-          if (pairs[j].packed_pair != last_pair) {
-            first_blank_letters |= 1U << (pairs[j].packed_pair & 0xFF);
-            last_pair = pairs[j].packed_pair;
-          }
+        uint32_t total_words = 0;
+        for (uint32_t run_idx = run_start; run_idx < pair_idx; run_idx++) {
+          first_blank_letters |= 1U << (pairs[run_idx].packed_pair & 0xFF);
+          total_words += pairs[run_idx].word_count;
+        }
+        const uint32_t lookup_bytes = total_words * (uint32_t)length;
+        if (lookup_bytes > local_max_bytes) {
+          local_max_bytes = lookup_bytes;
         }
 
-        uint32_t bucket_idx =
+        const uint32_t bucket_idx =
             bit_rack_get_bucket_index(&rack, wfl->num_double_blank_buckets);
-        uint32_t entry_idx = wfl->double_blank_bucket_starts[bucket_idx] +
-                             bucket_counts[bucket_idx]++;
+        const uint32_t entry_idx = wfl->double_blank_bucket_starts[bucket_idx] +
+                                   bucket_counts[bucket_idx]++;
         WMPEntry *entry = &wfl->double_blank_map_entries[entry_idx];
         memset(entry->bucket_or_inline, 0, WMP_INLINE_VALUE_BYTES);
         entry->first_blank_letters = first_blank_letters;
         wmp_entry_write_bit_rack(entry, &rack);
 
-        run_start = i;
+        run_start = pair_idx;
       }
     }
   }
+  a->max_word_lookup_bytes = local_max_bytes;
 
   wmp_build_progress_complete(a->progress);
   if (a->sem) {
@@ -939,77 +963,26 @@ static void *build_double_blank_entries_direct(void *arg) {
 }
 
 // ============================================================================
-// max_word_lookup_bytes calculation
+// Phase 4: Build runtime word lookup indexes and Bloom filters
 // ============================================================================
 
-static uint32_t wfl_get_word_count(const WMPForLength *wfl,
-                                   const BitRack *bit_rack, int word_length) {
-  uint32_t bucket_idx =
-      bit_rack_get_bucket_index(bit_rack, wfl->num_word_buckets);
-  uint32_t start = wfl->word_bucket_starts[bucket_idx];
-  uint32_t end = wfl->word_bucket_starts[bucket_idx + 1];
-  for (uint32_t i = start; i < end; i++) {
-    BitRack entry_rack = wmp_entry_read_bit_rack(&wfl->word_map_entries[i]);
-    if (bit_rack_equals(&entry_rack, bit_rack)) {
-      const WMPEntry *e = &wfl->word_map_entries[i];
-      if (wmp_entry_is_inlined(e)) {
-        return (uint32_t)wmp_entry_number_of_inlined_words(e, word_length);
-      }
-      return e->num_words;
-    }
+typedef struct {
+  WMPForLength *wfl;
+  WMPBuildProgress *progress;
+  ThreadSemaphore *sem;
+} IndexBuildArg;
+
+static void *build_word_index_thread(void *arg) {
+  const IndexBuildArg *index_arg = (const IndexBuildArg *)arg;
+  if (wmp_build_cancelled_release(index_arg->progress, index_arg->sem)) {
+    return NULL;
   }
-  return 0;
-}
-
-static uint32_t calculate_max_word_lookup_bytes(WMP *wmp) {
-  uint32_t max_bytes = 0;
-  for (int len = 2; len <= BOARD_DIM; len++) {
-    WMPForLength *wfl = &wmp->wfls[len];
-    for (uint32_t i = 0; i < wfl->num_double_blank_entries; i++) {
-      const WMPEntry *entry = &wfl->double_blank_map_entries[i];
-      BitRack rack = wmp_entry_read_bit_rack(entry);
-      uint32_t first_blanks = entry->first_blank_letters;
-      uint32_t total_words = 0;
-
-      bit_rack_set_letter_count(&rack, BLANK_MACHINE_LETTER, 1);
-      for (int ml1 = 1; ml1 < BIT_RACK_MAX_ALPHABET_SIZE; ml1++) {
-        if (!(first_blanks & (1U << ml1))) {
-          continue;
-        }
-        bit_rack_add_letter(&rack, (MachineLetter)ml1);
-
-        uint32_t blank_bucket =
-            bit_rack_get_bucket_index(&rack, wfl->num_blank_buckets);
-        uint32_t bstart = wfl->blank_bucket_starts[blank_bucket];
-        uint32_t bend = wfl->blank_bucket_starts[blank_bucket + 1];
-        for (uint32_t bi = bstart; bi < bend; bi++) {
-          BitRack blank_rack =
-              wmp_entry_read_bit_rack(&wfl->blank_map_entries[bi]);
-          if (bit_rack_equals(&blank_rack, &rack)) {
-            uint32_t second_blanks = wfl->blank_map_entries[bi].blank_letters;
-            for (int ml2 = ml1; ml2 < BIT_RACK_MAX_ALPHABET_SIZE; ml2++) {
-              if (!(second_blanks & (1U << ml2))) {
-                continue;
-              }
-              bit_rack_add_letter(&rack, (MachineLetter)ml2);
-              bit_rack_set_letter_count(&rack, BLANK_MACHINE_LETTER, 0);
-              total_words += wfl_get_word_count(wfl, &rack, len);
-              bit_rack_set_letter_count(&rack, BLANK_MACHINE_LETTER, 1);
-              bit_rack_take_letter(&rack, (MachineLetter)ml2);
-            }
-            break;
-          }
-        }
-        bit_rack_take_letter(&rack, (MachineLetter)ml1);
-      }
-
-      uint32_t bytes = total_words * len;
-      if (bytes > max_bytes) {
-        max_bytes = bytes;
-      }
-    }
+  wfl_build_word_index(index_arg->wfl);
+  wmp_build_progress_complete(index_arg->progress);
+  if (index_arg->sem) {
+    thread_sem_release(index_arg->sem);
   }
-  return max_bytes;
+  return NULL;
 }
 
 // ============================================================================
@@ -1045,10 +1018,11 @@ static void sort_lengths_by_work(int *lengths, const uint32_t *work,
   }
 }
 
-static WMP *make_wmp_from_words_with_progress(const DictionaryWordList *words,
-                                              const LetterDistribution *ld,
-                                              int num_threads,
-                                              WMPBuildProgress *progress) {
+static WMP *make_wmp_from_words_with_options(const DictionaryWordList *words,
+                                             const LetterDistribution *ld,
+                                             int num_threads,
+                                             WMPBuildProgress *progress,
+                                             bool build_index) {
   if (ld->distribution[BLANK_MACHINE_LETTER] > 2) {
     log_fatal("cannot create WMP with more than 2 blanks");
     return NULL;
@@ -1287,19 +1261,71 @@ static WMP *make_wmp_from_words_with_progress(const DictionaryWordList *words,
     free(scratch[len].scratch2);
     free(scratch[len].bucket_counts);
     free(scratch[len].unique_racks);
+    free(scratch[len].unique_word_counts);
   }
 
   if (wmp_build_progress_is_cancelled(progress)) {
     wmp_destroy(wmp);
     return NULL;
   }
-  wmp_build_progress_set_stage(progress, WMP_BUILD_INDEXES, BOARD_DIM - 1);
-  // Calculate max_word_lookup_bytes
-  wmp->max_word_lookup_bytes = calculate_max_word_lookup_bytes(wmp);
 
+  // Reduce per-length max_word_lookup_bytes computed during Phase 3
+  uint32_t max_word_lookup_bytes = 0;
+  for (int active_idx = 0; active_idx < num_active_lengths; active_idx++) {
+    const int len = sorted_lengths[active_idx];
+    if (dbl_args[len].max_word_lookup_bytes > max_word_lookup_bytes) {
+      max_word_lookup_bytes = dbl_args[len].max_word_lookup_bytes;
+    }
+  }
+  wmp->max_word_lookup_bytes = max_word_lookup_bytes;
+
+  if (!build_index) {
+    return wmp;
+  }
+
+  wmp_build_progress_set_stage(progress, WMP_BUILD_INDEXES, BOARD_DIM - 1);
+  // Build runtime lookup indexes and Bloom filters in parallel (work-descending
+  // order, followed by any empty lengths)
+  int all_lengths[BOARD_DIM - 1];
+  int num_all_lengths = 0;
+  for (int active_idx = 0; active_idx < num_active_lengths; active_idx++) {
+    all_lengths[num_all_lengths++] = sorted_lengths[active_idx];
+  }
   for (int len = 2; len <= BOARD_DIM; len++) {
-    wfl_build_word_index(&wmp->wfls[len]);
-    wmp_build_progress_complete(progress);
+    if (num_words_by_length[len] == 0) {
+      all_lengths[num_all_lengths++] = len;
+    }
+  }
+
+  IndexBuildArg index_args[BOARD_DIM + 1];
+  cpthread_t index_threads[BOARD_DIM + 1];
+
+  if (num_threads == 1) {
+    for (int len_idx = 0; len_idx < num_all_lengths; len_idx++) {
+      const int len = all_lengths[len_idx];
+      index_args[len].wfl = &wmp->wfls[len];
+      index_args[len].progress = progress;
+      index_args[len].sem = NULL;
+      build_word_index_thread(&index_args[len]);
+    }
+  } else {
+    for (int len_idx = 0; len_idx < num_all_lengths; len_idx++) {
+      const int len = all_lengths[len_idx];
+      index_args[len].wfl = &wmp->wfls[len];
+      index_args[len].progress = progress;
+      index_args[len].sem = &sem;
+      thread_sem_acquire(&sem);
+      cpthread_create(&index_threads[len], build_word_index_thread,
+                      &index_args[len]);
+    }
+    for (int len_idx = 0; len_idx < num_all_lengths; len_idx++) {
+      cpthread_join(index_threads[all_lengths[len_idx]]);
+    }
+  }
+
+  if (wmp_build_progress_is_cancelled(progress)) {
+    wmp_destroy(wmp);
+    return NULL;
   }
 
   return wmp;
@@ -1307,18 +1333,25 @@ static WMP *make_wmp_from_words_with_progress(const DictionaryWordList *words,
 
 WMP *make_wmp_from_words(const DictionaryWordList *words,
                          const LetterDistribution *ld, int num_threads) {
-  return make_wmp_from_words_with_progress(words, ld, num_threads, NULL);
+  return make_wmp_from_words_with_options(words, ld, num_threads, NULL, true);
 }
 
-WMP *make_wmp_from_kwg_with_progress(const KWG *kwg,
-                                     const LetterDistribution *ld,
-                                     int num_threads,
-                                     WMPBuildProgress *progress) {
+WMP *make_wmp_from_words_no_index(const DictionaryWordList *words,
+                                  const LetterDistribution *ld,
+                                  int num_threads) {
+  return make_wmp_from_words_with_options(words, ld, num_threads, NULL, false);
+}
+
+static WMP *make_wmp_from_kwg_with_options(const KWG *kwg,
+                                           const LetterDistribution *ld,
+                                           int num_threads,
+                                           WMPBuildProgress *progress,
+                                           bool build_index) {
   wmp_build_progress_set_stage(progress, WMP_BUILD_WORD_LIST, 0);
   DictionaryWordList *words = dictionary_word_list_create();
   kwg_write_words(kwg, kwg_get_dawg_root_node_index(kwg), words, NULL);
-  WMP *wmp =
-      make_wmp_from_words_with_progress(words, ld, num_threads, progress);
+  WMP *wmp = make_wmp_from_words_with_options(words, ld, num_threads, progress,
+                                              build_index);
   dictionary_word_list_destroy(words);
   if (wmp) {
     wmp->kwg_hash = kwg_get_hash(kwg);
@@ -1326,7 +1359,19 @@ WMP *make_wmp_from_kwg_with_progress(const KWG *kwg,
   return wmp;
 }
 
+WMP *make_wmp_from_kwg_with_progress(const KWG *kwg,
+                                     const LetterDistribution *ld,
+                                     int num_threads,
+                                     WMPBuildProgress *progress) {
+  return make_wmp_from_kwg_with_options(kwg, ld, num_threads, progress, true);
+}
+
 WMP *make_wmp_from_kwg(const KWG *kwg, const LetterDistribution *ld,
                        int num_threads) {
   return make_wmp_from_kwg_with_progress(kwg, ld, num_threads, NULL);
+}
+
+WMP *make_wmp_from_kwg_no_index(const KWG *kwg, const LetterDistribution *ld,
+                                int num_threads) {
+  return make_wmp_from_kwg_with_options(kwg, ld, num_threads, NULL, false);
 }
